@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">Nexo</string>
+    <string name="tab_feed">Amis</string>
+    <string name="tab_camera">Caméra</string>
+    <string name="tab_chat">Chat</string>
+    <string name="tab_map">Carte</string>
+    <string name="add_peer">Ajouter</string>
+    <string name="sync_now">Actualiser</string>
+    <string name="my_qr_title">Mon code Nexo</string>
+    <string name="scan_qr_title">Scanner</string>
+    <string name="paste_link_title">Lien</string>
+    <string name="e2ee_badge">Discussions privées</string>
+    <string name="feed_empty_title">Aucune photo pour le moment</string>
+    <string name="feed_empty_subtitle">Ajoute tes amis pour partager des photos et moments en privé.</string>
+    <string name="chat_empty_title">Pas encore de discussions</string>
+    <string name="chat_empty_subtitle">Ajoute un ami avec son @, ton QR code ou ton lien pour commencer à discuter en privé.</string>
+    <string name="camera_permission_rationale">Autorise la caméra pour prendre des photos avec filtres et scanner le code de tes amis.</string>
+    <string name="grant_camera">Activer la caméra</string>
+    <string name="servers_title">Paramètres</string>
+    <string name="profile_title">Mon profil</string>
+    <string name="servers_subtitle">Options avancées de messagerie et serveurs privés.</string>
+    <string name="notif_channel_messages">Messages privés</string>
+    <string name="notif_channel_messages_desc">Notifications de nouveaux messages et photos de tes amis</string>
+    <string name="notif_channel_requests">Demandes d’amis</string>
+    <string name="notif_channel_requests_desc">Alertes quand quelqu’un veut t’ajouter sur Nexo</string>
+</resources>

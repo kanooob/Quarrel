@@ -1,0 +1,6 @@
+{
+  "name": "Nexo",
+  "description": "Messagerie chiffrée, fil social et caméra P2P sans serveur avec synchronisation directe entre appareils.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
