@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
@@ -108,6 +109,24 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
     val p2pStatus: StateFlow<P2pStatus> = p2pEngine.status
     val federationSyncState: StateFlow<FederationSyncState> = federationManager.syncState
 
+    private val _isAppForeground = MutableStateFlow(false)
+    private val _isMediaPlaying = MutableStateFlow(false)
+
+    val isSelfOnline: StateFlow<Boolean> = combine(
+        identity,
+        _isAppForeground,
+        p2pStatus,
+        federationSyncState,
+        _isMediaPlaying
+    ) { me, fg, p2p, fed, media ->
+        if (me?.isOnboarded != true) {
+            false
+        } else {
+            val connectedInApp = fg && (fed.activeServerCount > 0 || p2p.isListening)
+            connectedInApp || media
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     val feedbackMessage: StateFlow<String?> = _feedbackMessage.asStateFlow()
 
@@ -129,6 +148,17 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
             repository.pruneExpiredMessages()
         }
         viewModelScope.launch {
+            isSelfOnline
+                .collectLatest { onlineNow ->
+                    val me = identity.value ?: return@collectLatest
+                    if (me.isOnboarded && me.shareActivityStatus) {
+                        broadcastCurrentPresence(me.activityType, me.activityDetail, onlineNow)
+                    } else if (me.isOnboarded) {
+                        broadcastCurrentPresence("", "", onlineNow)
+                    }
+                }
+        }
+        viewModelScope.launch {
             repository.identityFlow
                 .filterNotNull()
                 .map { it.peerId to it.dbName }
@@ -144,6 +174,39 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                         federationManager.syncAllServers()
                     }
                 }
+        }
+    }
+
+    fun onAppForeground() {
+        _isAppForeground.value = true
+        startP2p()
+    }
+
+    fun onAppBackground() {
+        _isAppForeground.value = false
+        val playback = AudioPlaybackDetector.detectPlayback(getApplication())
+        _isMediaPlaying.value = playback.isPlaying
+        viewModelScope.launch {
+            val me = identity.value
+            if (me?.isOnboarded == true) {
+                if (playback.isPlaying && me.autoDetectAudioActivity) {
+                    val encoded = ActivityType.encodeRichDetail(
+                        appName = playback.suggestedAppLabel,
+                        details = "",
+                        state = "",
+                        startedAt = playback.sessionStartedAt
+                    )
+                    repository.setActivityStatus(playback.suggestedActivityType, encoded)
+                    broadcastCurrentPresence(playback.suggestedActivityType, encoded, true)
+                } else {
+                    broadcastCurrentPresence(
+                        type = if (me.shareActivityStatus) me.activityType else "",
+                        detail = if (me.shareActivityStatus) me.activityDetail else "",
+                        isOnline = playback.isPlaying
+                    )
+                }
+            }
+            stopP2p()
         }
     }
 
@@ -339,10 +402,11 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
             repository.setUseHandle(enabled)
             if (!enabled) {
                 federationManager.removeMyHandleFromPublicDirectory()
-                _feedbackMessage.value = "Identifiant @ désactivé (aucun @ exposé)"
+                _feedbackMessage.value = "Nom d’utilisateur désactivé"
             } else {
                 val me = repository.getOrCreateIdentity()
-                _feedbackMessage.value = "Identifiant @ activé : ${me.displayHandle}"
+                federationManager.publishMyHandleToServers(force = true)
+                _feedbackMessage.value = "Nom d’utilisateur activé (${me.normalizedHandle}) — profil trouvable"
             }
         }
     }
@@ -367,19 +431,21 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateHandle(rawHandle: String) {
+    fun updateHandle(rawHandle: String, onResult: (Result<String>) -> Unit = {}) {
         viewModelScope.launch {
             val availability = federationManager.checkHandleAvailability(rawHandle)
             availability.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "Cet @ est déjà utilisé."
+                _feedbackMessage.value = err.message ?: "Ce nom d'utilisateur est déjà pris."
+                onResult(Result.failure(err))
             }.onSuccess { uniqueNorm ->
                 repository.updateHandle(uniqueNorm)
                 val publishedCount = federationManager.publishMyHandleToServers(force = true)
                 _feedbackMessage.value = if (publishedCount > 0) {
-                    "Identifiant unique @$uniqueNorm enregistré !"
+                    "Nom d'utilisateur \"$uniqueNorm\" enregistré et trouvable !"
                 } else {
-                    "Identifiant enregistré : @$uniqueNorm"
+                    "Nom d'utilisateur enregistré : $uniqueNorm"
                 }
+                onResult(Result.success(uniqueNorm))
             }
         }
     }
@@ -409,18 +475,45 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun broadcastCurrentPresence(type: String, detail: String) {
-        if (identity.value?.shareActivityStatus == true) {
-            federationManager.broadcastPresenceToApprovedPeers(type, detail)
-            broadcastP2pControl(
-                JSONObject().apply {
-                    put("ctrl", "presence")
-                    put("activityType", type)
-                    put("activityDetail", detail)
-                    put("ts", System.currentTimeMillis())
-                }
+    fun setRichActivityStatus(
+        type: String,
+        appName: String,
+        details: String,
+        state: String,
+        withTimer: Boolean
+    ) {
+        val encoded = if (type.isBlank()) {
+            ""
+        } else {
+            ActivityType.encodeRichDetail(
+                appName = appName,
+                details = details,
+                state = state,
+                startedAt = if (withTimer) System.currentTimeMillis() else 0L
             )
         }
+        setActivityStatus(type, encoded)
+    }
+
+    private suspend fun broadcastCurrentPresence(
+        type: String,
+        detail: String,
+        isOnline: Boolean = isSelfOnline.value
+    ) {
+        val me = identity.value ?: return
+        val shareAct = me.shareActivityStatus
+        val finalType = if (shareAct) type else ""
+        val finalDetail = if (shareAct) detail else ""
+        federationManager.broadcastPresenceToApprovedPeers(finalType, finalDetail, isOnline)
+        broadcastP2pControl(
+            JSONObject().apply {
+                put("ctrl", "presence")
+                put("online", isOnline)
+                put("activityType", finalType)
+                put("activityDetail", finalDetail)
+                put("ts", System.currentTimeMillis())
+            }
+        )
     }
 
     fun setShareActivityStatus(enabled: Boolean) {
@@ -429,10 +522,12 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
             val me = identity.value
             val type = if (enabled) (me?.activityType ?: "") else ""
             val detail = if (enabled) (me?.activityDetail ?: "") else ""
-            federationManager.broadcastPresenceToApprovedPeers(type, detail)
+            val onlineNow = isSelfOnline.value
+            federationManager.broadcastPresenceToApprovedPeers(type, detail, onlineNow)
             broadcastP2pControl(
                 JSONObject().apply {
                     put("ctrl", "presence")
+                    put("online", onlineNow)
                     put("activityType", type)
                     put("activityDetail", detail)
                     put("ts", System.currentTimeMillis())
@@ -442,19 +537,25 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun isAutoAudioPlaceholder(rawDetail: String): Boolean {
+        val parts = ActivityType.parseRichDetail(rawDetail)
+        return rawDetail in setOf("Lecture média en cours", "Session de jeu en cours", "Lecture en cours") ||
+            (parts.appName in setOf("Jeu mobile", "Lecteur vidéo", "Lecteur audio") && parts.details.isBlank())
+    }
+
     fun setAutoDetectAudioActivity(enabled: Boolean) {
         viewModelScope.launch {
             repository.setAutoDetectAudioActivity(enabled)
             if (enabled) {
                 refreshDiscordAndAudioActivity(showNotice = true)
-            } else if (identity.value?.activityDetail in setOf("Lecture média en cours", "Session de jeu en cours", "Lecture en cours")) {
+            } else if (isAutoAudioPlaceholder(identity.value?.activityDetail.orEmpty())) {
                 repository.setActivityStatus(ActivityType.NONE, "")
                 broadcastCurrentPresence(ActivityType.NONE, "")
             }
             _feedbackMessage.value = if (enabled) {
-                "Détection de lecture audio activée"
+                "Détection média Kizzy activée"
             } else {
-                "Détection de lecture audio désactivée"
+                "Détection média désactivée"
             }
         }
     }
@@ -464,6 +565,8 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
             val me = identity.value ?: return@launch
             var updatedType: String? = null
             var updatedDetail: String? = null
+            val playback = AudioPlaybackDetector.detectPlayback(getApplication())
+            _isMediaPlaying.value = playback.isPlaying
 
             if (me.discordUserId.isNotBlank()) {
                 val res = DiscordClient.fetchLanyardPresence(me.discordUserId)
@@ -477,24 +580,32 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                     if (presence.activityType.isNotBlank()) {
                         updatedType = presence.activityType
                         updatedDetail = presence.activityDetail
+                        if (ActivityType.isMediaActivity(presence.activityType) &&
+                            presence.discordStatus != "offline"
+                        ) {
+                            _isMediaPlaying.value = true
+                        }
                     }
                 }
             }
 
             if (updatedType == null && me.autoDetectAudioActivity) {
-                val playback = AudioPlaybackDetector.detectPlayback(getApplication())
                 if (playback.isPlaying) {
-                    val hasManualTitle = me.activityDetail.isNotBlank() &&
-                        me.activityDetail !in setOf("Lecture média en cours", "Session de jeu en cours", "Lecture en cours")
-                    updatedType = if (hasManualTitle && me.activityType.isNotBlank()) me.activityType else playback.suggestedActivityType
-                    updatedDetail = if (hasManualTitle) {
+                    val existingParts = ActivityType.parseRichDetail(me.activityDetail)
+                    val hasManual = !isAutoAudioPlaceholder(me.activityDetail) &&
+                        (existingParts.details.isNotBlank() || existingParts.appName.isNotBlank())
+                    updatedType = if (hasManual && me.activityType.isNotBlank()) me.activityType else playback.suggestedActivityType
+                    updatedDetail = if (hasManual) {
                         me.activityDetail
-                    } else if (playback.suggestedActivityType == ActivityType.GAMING) {
-                        "Session de jeu en cours"
                     } else {
-                        "Lecture média en cours"
+                        ActivityType.encodeRichDetail(
+                            appName = playback.suggestedAppLabel,
+                            details = "",
+                            state = "",
+                            startedAt = playback.sessionStartedAt
+                        )
                     }
-                } else if (me.activityDetail in setOf("Lecture média en cours", "Session de jeu en cours", "Lecture en cours")) {
+                } else if (isAutoAudioPlaceholder(me.activityDetail)) {
                     updatedType = ActivityType.NONE
                     updatedDetail = ""
                 }
@@ -509,7 +620,7 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                     _feedbackMessage.value = if (updatedType!!.isBlank()) {
                         "Aucune lecture en cours"
                     } else {
-                        "Activité synchronisée"
+                        "Activité Rich Presence synchronisée"
                     }
                 }
             }
@@ -645,6 +756,17 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSharePreciseLocation(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setSharePreciseLocation(enabled)
+            _feedbackMessage.value = if (enabled) {
+                "Mode localisation précise activé — actualise ta position sur la carte"
+            } else {
+                "Mode localisation approximative (ville) activé"
+            }
+        }
+    }
+
     fun setShowMapFeature(enabled: Boolean) {
         viewModelScope.launch {
             repository.setShowMapFeature(enabled)
@@ -668,9 +790,9 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
             if (enabled) {
                 val count = federationManager.publishMyHandleToServers(force = true)
                 _feedbackMessage.value = if (count > 0) {
-                    "Profil trouvable par @"
+                    "Profil trouvable par nom d'utilisateur"
                 } else {
-                    "Pseudo @ activé"
+                    "Nom d'utilisateur activé"
                 }
             } else {
                 federationManager.removeMyHandleFromPublicDirectory()
@@ -885,10 +1007,21 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun addPeerFromRawInput(rawInput: String, onSuccess: (PeerEntity) -> Unit = {}) {
+    fun addPeerFromRawInput(
+        rawInput: String,
+        customNickname: String? = null,
+        onSuccess: (PeerEntity) -> Unit = {}
+    ) {
+        val cleanNickname = customNickname?.trim()?.take(28)?.takeIf { it.isNotBlank() }
         val nostrHex = NostrCrypto.decodeNpubToHex(rawInput)
         if (nostrHex != null) {
-            addNostrContact(nostrHex, null, null, onSuccess)
+            addNostrContact(
+                npubOrHex = nostrHex,
+                displayName = cleanNickname,
+                handle = null,
+                isCustomNickname = cleanNickname != null,
+                onReady = onSuccess
+            )
             return
         }
 
@@ -900,12 +1033,17 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = p2pEngine.addPeerAndSync(parsed)
             result.onSuccess { peer ->
-                if (!peer.nostrPubHex.isNullOrBlank()) {
-                    federationManager.sendFriendHandshakeOverServers(peer.nostrPubHex)
+                val finalPeer = if (cleanNickname != null) {
+                    repository.updatePeerNickname(peer.peerId, cleanNickname) ?: peer
+                } else {
+                    peer
+                }
+                if (!finalPeer.nostrPubHex.isNullOrBlank()) {
+                    federationManager.sendFriendHandshakeOverServers(finalPeer.nostrPubHex)
                     federationManager.syncAllServers()
                 }
-                _feedbackMessage.value = "${peer.displayName} ajouté à tes amis !"
-                onSuccess(peer)
+                _feedbackMessage.value = "${finalPeer.displayName} ajouté à tes amis !"
+                onSuccess(finalPeer)
             }.onFailure { err ->
                 _feedbackMessage.value = err.message ?: "Impossible d’ajouter cet ami."
             }
@@ -916,6 +1054,7 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         npubOrHex: String,
         displayName: String? = null,
         handle: String? = null,
+        isCustomNickname: Boolean = false,
         onReady: (PeerEntity) -> Unit = {}
     ) {
         val hex = NostrCrypto.decodeNpubToHex(npubOrHex)
@@ -929,11 +1068,28 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                 _feedbackMessage.value = "C’est ton propre code."
                 return@launch
             }
-            val peer = repository.addOrUpdateNostrContact(hex, displayName, handle, isApproved = true)
+            val peer = repository.addOrUpdateNostrContact(
+                pubHex = hex,
+                displayName = displayName,
+                handle = handle,
+                isApproved = true,
+                isCustomNickname = isCustomNickname
+            )
             federationManager.sendFriendHandshakeOverServers(hex)
             federationManager.syncAllServers()
             _feedbackMessage.value = "Accès privé validé pour ${peer.displayName} !"
             onReady(peer)
+        }
+    }
+
+    fun updatePeerNickname(peerId: String, nickname: String) {
+        viewModelScope.launch {
+            val updated = repository.updatePeerNickname(peerId, nickname) ?: return@launch
+            _feedbackMessage.value = if (nickname.isNotBlank()) {
+                "Pseudo mis à jour : ${updated.displayName}"
+            } else {
+                "Pseudo réinitialisé"
+            }
         }
     }
 

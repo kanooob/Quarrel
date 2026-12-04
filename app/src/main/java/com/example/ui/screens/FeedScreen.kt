@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,12 +31,15 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,7 +49,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,7 +62,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -78,18 +81,21 @@ import com.example.federation.FederationSyncState
 import com.example.p2p.P2pStatus
 import com.example.p2p.PeerInvitePayload
 import com.example.ui.components.ActivityStatusPill
-import com.example.ui.components.P2pStatusStrip
 import com.example.ui.components.PeerAvatar
 import com.example.ui.components.formatRelativeTime
 import com.example.ui.theme.SnapBlue
 import com.example.ui.theme.SnapPink
 import com.example.ui.theme.SnapYellow
 import com.example.ui.theme.SnapYellowInk
+import com.example.ui.theme.WarmCoral
+import kotlinx.coroutines.delay
 import java.io.File
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FeedScreen(
     identity: LocalIdentity?,
+    isSelfOnline: Boolean,
     peers: List<PeerEntity>,
     pendingServerPeers: List<PeerEntity>,
     servers: List<ServerEntity>,
@@ -115,22 +121,42 @@ fun FeedScreen(
 ) {
     var draftText by remember { mutableStateOf("") }
     var zoomedImageModel by remember { mutableStateOf<Any?>(null) }
+    var postToDeleteId by remember { mutableStateOf<String?>(null) }
+    var pendingServerPeerToReject by remember { mutableStateOf<PeerEntity?>(null) }
+    var pendingP2pPeerToDismiss by remember { mutableStateOf<PeerInvitePayload?>(null) }
+    var manualRefreshPending by remember { mutableStateOf(false) }
 
-    val enabledServers = remember(servers) { servers.filter { it.enabled } }
     val showActivity = identity?.shareActivityStatus ?: true
+    val isSyncing = p2pStatus.isSyncing || federationSyncState.isSyncing
+    val isRefreshing = manualRefreshPending || isSyncing
+
+    LaunchedEffect(manualRefreshPending, isSyncing) {
+        if (manualRefreshPending && !isSyncing) {
+            delay(500L)
+            manualRefreshPending = false
+        }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
-        LazyColumn(
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                manualRefreshPending = true
+                onSyncNow()
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 640.dp)
-                .statusBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .statusBarsPadding()
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
             item(key = "header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -147,8 +173,8 @@ fun FeedScreen(
                                 name = identity.displayName,
                                 peerId = identity.peerId,
                                 size = 40.dp,
-                                isOnline = true,
-                                presenceStatus = if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                isOnline = isSelfOnline,
+                                presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
                                 avatarPath = identity.avatarPath,
                                 onClick = onOpenProfile
                             )
@@ -207,16 +233,6 @@ fun FeedScreen(
                 }
             }
 
-            item(key = "p2p_strip") {
-                P2pStatusStrip(
-                    status = p2pStatus,
-                    pendingOutboxCount = pendingOutboxCount,
-                    federationMessage = if (enabledServers.isNotEmpty()) federationSyncState.summaryMessage else null,
-                    onSyncClick = onSyncNow,
-                    onOpenQrClick = onOpenQrConnect
-                )
-            }
-
             val storyFriends = peers.filter { !it.isGroup }
             if (storyFriends.isNotEmpty()) {
                 item(key = "friends_story_strip") {
@@ -239,8 +255,7 @@ fun FeedScreen(
                                     peerId = friend.peerId,
                                     size = 56.dp,
                                     isOnline = friend.isOnline,
-                                    avatarPath = friend.avatarPath,
-                                    hasStoryRing = true
+                                    avatarPath = friend.avatarPath
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
@@ -280,7 +295,7 @@ fun FeedScreen(
                 PendingServerFriendBanner(
                     peer = pendingPeer,
                     onApprove = { onApproveServerPeer(pendingPeer.peerId) },
-                    onReject = { onRejectServerPeer(pendingPeer.peerId) }
+                    onReject = { pendingServerPeerToReject = pendingPeer }
                 )
             }
 
@@ -291,7 +306,7 @@ fun FeedScreen(
                 PendingPeerRequestBanner(
                     request = req,
                     onAccept = { onAcceptPendingRequest(req) },
-                    onDismiss = { onDismissPendingRequest(req.peerId) }
+                    onDismiss = { pendingP2pPeerToDismiss = req }
                 )
             }
 
@@ -314,7 +329,8 @@ fun FeedScreen(
                                 name = identity?.displayName ?: "Moi",
                                 peerId = identity?.peerId ?: "me",
                                 size = 38.dp,
-                                presenceStatus = if (identity?.discordUserId?.isNotBlank() == true) identity.discordStatus else "online",
+                                isOnline = isSelfOnline,
+                                presenceStatus = if (!isSelfOnline) "offline" else if (identity?.discordUserId?.isNotBlank() == true) identity.discordStatus else "online",
                                 avatarPath = identity?.avatarPath,
                                 onClick = onOpenProfile
                             )
@@ -422,11 +438,12 @@ fun FeedScreen(
                     FeedPostCard(
                         post = post,
                         isMine = isMine,
+                        isSelfOnline = isSelfOnline,
                         peer = peer,
                         showActivity = showActivity,
                         myAvatarPath = identity?.avatarPath,
                         onToggleLike = { onToggleLike(post.id) },
-                        onDelete = { onDeletePost(post.id) },
+                        onDelete = { postToDeleteId = post.id },
                         onAvatarClick = {
                             if (isMine) {
                                 onOpenProfile()
@@ -443,6 +460,7 @@ fun FeedScreen(
                     )
                 }
             }
+        }
         }
     }
 
@@ -483,6 +501,78 @@ fun FeedScreen(
                 }
             }
         }
+    }
+
+    postToDeleteId?.let { targetPostId ->
+        AlertDialog(
+            onDismissRequest = { postToDeleteId = null },
+            title = { Text("Supprimer cette publication ?") },
+            text = { Text("Cette action supprimera définitivement cette publication de ton fil.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeletePost(targetPostId)
+                        postToDeleteId = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
+                ) {
+                    Text("Supprimer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { postToDeleteId = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
+    }
+
+    pendingServerPeerToReject?.let { targetPeer ->
+        AlertDialog(
+            onDismissRequest = { pendingServerPeerToReject = null },
+            title = { Text("Supprimer la demande de ${targetPeer.displayName} ?") },
+            text = { Text("Cette demande d’ami sera refusée et retirée de ta liste.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRejectServerPeer(targetPeer.peerId)
+                        pendingServerPeerToReject = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
+                ) {
+                    Text("Supprimer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingServerPeerToReject = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
+    }
+
+    pendingP2pPeerToDismiss?.let { req ->
+        AlertDialog(
+            onDismissRequest = { pendingP2pPeerToDismiss = null },
+            title = { Text("Supprimer la demande de ${req.displayName} ?") },
+            text = { Text("Cette demande d’ami à proximité sera supprimée.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDismissPendingRequest(req.peerId)
+                        pendingP2pPeerToDismiss = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
+                ) {
+                    Text("Supprimer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingP2pPeerToDismiss = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
     }
 }
 
@@ -605,6 +695,7 @@ fun PendingPeerRequestBanner(
 private fun FeedPostCard(
     post: FeedPostEntity,
     isMine: Boolean,
+    isSelfOnline: Boolean,
     peer: PeerEntity?,
     showActivity: Boolean,
     myAvatarPath: String?,
@@ -661,7 +752,7 @@ private fun FeedPostCard(
                             name = post.authorName,
                             peerId = post.authorId,
                             size = 40.dp,
-                            isOnline = if (isMine) true else peer?.isOnline,
+                            isOnline = if (isMine) isSelfOnline else peer?.isOnline,
                             avatarPath = if (isMine) myAvatarPath else peer?.avatarPath,
                             onClick = onAvatarClick
                         )
@@ -821,15 +912,20 @@ private fun EmptyFeedCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_empty_mesh_1795465349922),
-                contentDescription = "Illustration moments entre amis",
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(160.dp)
-                    .clip(RoundedCornerShape(18.dp)),
-                contentScale = ContentScale.Crop
-            )
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(SnapBlue.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Group,
+                    contentDescription = null,
+                    tint = SnapBlue,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
             Text(
                 text = stringResource(R.string.feed_empty_title),
                 style = MaterialTheme.typography.titleLarge,

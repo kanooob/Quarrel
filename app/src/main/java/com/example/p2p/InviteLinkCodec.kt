@@ -29,9 +29,11 @@ data class PeerInvitePayload(
 )
 
 object InviteLinkCodec {
-    private const val SCHEME = "nexo"
+    private const val SCHEME = "quarrel"
+    private const val LEGACY_SCHEME = "nexo"
     private const val HOST_PATH = "peer"
-    private const val COMPACT_PREFIX = "NEXO1:"
+    private const val COMPACT_PREFIX = "QUARREL1:"
+    private const val LEGACY_COMPACT_PREFIX = "NEXO1:"
 
     fun encodeUri(payload: PeerInvitePayload): String {
         val builder = Uri.Builder()
@@ -70,10 +72,15 @@ object InviteLinkCodec {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return null
 
-        // 1. Try compact code NEXO1:...
-        if (trimmed.startsWith(COMPACT_PREFIX, ignoreCase = true)) {
+        // 1. Try compact code QUARREL1:... or legacy NEXO1:...
+        val matchedPrefix = when {
+            trimmed.startsWith(COMPACT_PREFIX, ignoreCase = true) -> COMPACT_PREFIX
+            trimmed.startsWith(LEGACY_COMPACT_PREFIX, ignoreCase = true) -> LEGACY_COMPACT_PREFIX
+            else -> null
+        }
+        if (matchedPrefix != null) {
             return runCatching {
-                val b64 = trimmed.substring(COMPACT_PREFIX.length)
+                val b64 = trimmed.substring(matchedPrefix.length)
                 val decoded = Base64.decode(b64, Base64.URL_SAFE or Base64.NO_WRAP)
                 val json = JSONObject(String(decoded, StandardCharsets.UTF_8))
                 parseFromJson(json)
@@ -85,10 +92,10 @@ object InviteLinkCodec {
             return runCatching { parseFromJson(JSONObject(trimmed)) }.getOrNull()
         }
 
-        // 3. Try nexo://peer?... URI
+        // 3. Try quarrel://peer?... or legacy nexo://peer?... URI
         return runCatching {
             val uri = Uri.parse(trimmed)
-            if (uri.scheme != SCHEME || uri.host != HOST_PATH) return null
+            if ((uri.scheme != SCHEME && uri.scheme != LEGACY_SCHEME) || uri.host != HOST_PATH) return null
             val pub = uri.getQueryParameter("pub")?.takeIf { it.isNotBlank() } ?: return null
             val id = uri.getQueryParameter("id")?.takeIf { it.isNotBlank() }
                 ?: CryptoManager.derivePeerIdFromBase64(pub)
@@ -134,7 +141,7 @@ object InviteLinkCodec {
         val width = matrix.width
         val height = matrix.height
         val pixels = IntArray(width * height)
-        val fg = Color.parseColor("#0B111E")
+        val fg = Color.parseColor("#0D1012")
         val bg = Color.WHITE
         for (y in 0 until height) {
             val offset = y * width

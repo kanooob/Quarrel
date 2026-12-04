@@ -1,6 +1,6 @@
 {
-  "name": "Nexo",
-  "description": "Messagerie chiffrée, fil social et caméra P2P sans serveur avec synchronisation directe entre appareils.",
+  "name": "Quarrel",
+  "description": "Messagerie privée chiffrée grand public avec synchronisation cloud via relais et P2P local.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

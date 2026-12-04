@@ -130,6 +130,7 @@ fun PeerProfileScreen(
     showStreaks: Boolean,
     showActivityStatus: Boolean,
     onToggleAllowPhotos: (Boolean) -> Unit,
+    onUpdatePeerNickname: (peerId: String, nickname: String) -> Unit = { _, _ -> },
     onUpdateGroup: (groupId: String, newName: String, members: List<PeerEntity>, newAvatar: Bitmap?) -> Unit = { _, _, _, _ -> },
     onLeaveGroup: () -> Unit = {},
     onOpenChat: () -> Unit,
@@ -141,6 +142,7 @@ fun PeerProfileScreen(
     val context = LocalContext.current
     var selectedTab by remember { mutableIntStateOf(0) }
     var zoomedFile by remember { mutableStateOf<File?>(null) }
+    var showEditNicknameDialog by remember { mutableStateOf(false) }
     var showEditGroupDialog by remember { mutableStateOf(false) }
     var showLeaveGroupDialog by remember { mutableStateOf(false) }
 
@@ -278,6 +280,22 @@ fun PeerProfileScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
+                            if (!peer.isGroup) {
+                                IconButton(
+                                    onClick = { showEditNicknameDialog = true },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("edit_peer_nickname_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Edit,
+                                        contentDescription = "Ajouter ou modifier un pseudo",
+                                        tint = SnapYellow,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                             if (showStreaks && peer.streakCount > 0) {
                                 StreakBadge(streakCount = peer.streakCount)
                             }
@@ -342,6 +360,59 @@ fun PeerProfileScreen(
                 }
 
                 if (!peer.isGroup) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable { showEditNicknameDialog = true }
+                            .testTag("peer_nickname_row")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = null,
+                                    tint = SnapYellow,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "Pseudo de l’ami",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = if (peer.hasCustomNickname) {
+                                            "Surnom actuel : ${peer.displayName}"
+                                        } else {
+                                            "Donner un pseudo personnalisé à cet ami"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (peer.hasCustomNickname) "Modifier" else "Ajouter",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = SnapBlue
+                            )
+                        }
+                    }
+
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surface,
@@ -642,6 +713,58 @@ fun PeerProfileScreen(
             }
         }
     }
+    if (showEditNicknameDialog && !peer.isGroup) {
+        var nicknameInput by remember(peer.peerId, peer.displayName) {
+            mutableStateOf(
+                if (peer.displayName.startsWith("npub1")) "" else peer.displayName
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { showEditNicknameDialog = false },
+            title = { Text("Pseudo de l’ami") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Choisis le nom affiché pour cet ami dans tes discussions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = nicknameInput,
+                        onValueChange = { if (it.length <= 28) nicknameInput = it },
+                        label = { Text("Pseudo") },
+                        placeholder = { Text("Ex : Alex, Camille…") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_peer_nickname_input"),
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showEditNicknameDialog = false
+                        onUpdatePeerNickname(peer.peerId, nicknameInput)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SnapYellow,
+                        contentColor = SnapYellowInk
+                    ),
+                    modifier = Modifier.testTag("confirm_edit_peer_nickname_button")
+                ) {
+                    Text("Enregistrer", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showEditNicknameDialog = false }) {
+                    Text("Annuler")
+                }
+            }
+        )
+    }
+
     if (showEditGroupDialog && peer.isGroup) {
         EditGroupDialog(
             group = peer,

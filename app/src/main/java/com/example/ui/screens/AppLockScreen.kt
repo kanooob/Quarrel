@@ -43,8 +43,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.data.identity.BiometricLockHelper
 import com.example.data.identity.LocalIdentity
+import com.example.ui.theme.QuarrelOlive
 import com.example.ui.theme.SnapBlue
-import com.example.ui.theme.SnapYellow
 import com.example.ui.theme.WarmCoral
 
 @Composable
@@ -67,7 +67,7 @@ fun AppLockScreen(
     fun triggerBiometric() {
         BiometricLockHelper.authenticate(
             context = context,
-            title = "Déverrouiller Nexo",
+            title = "Déverrouiller Quarrel",
             subtitle = "Confirme ton identité pour accéder à tes conversations",
             negativeButtonText = if (hasPin) "Utiliser le code PIN" else "Annuler",
             onSuccess = onUnlocked,
@@ -103,22 +103,22 @@ fun AppLockScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.padding(top = 28.dp)
             ) {
-                Surface(
-                    shape = CircleShape,
-                    color = SnapYellow.copy(alpha = 0.16f),
-                    modifier = Modifier.size(68.dp)
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(QuarrelOlive.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Filled.Lock,
-                            contentDescription = "Nexo verrouillé",
-                            tint = SnapYellow,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Filled.Lock,
+                        contentDescription = "Verrouillage",
+                        tint = QuarrelOlive,
+                        modifier = Modifier.size(34.dp)
+                    )
                 }
                 Text(
-                    text = "Nexo verrouillé",
+                    text = "Quarrel verrouillé",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground
@@ -149,13 +149,13 @@ fun AppLockScreen(
                                     .background(
                                         when {
                                             errorText != null -> WarmCoral
-                                            filled -> SnapYellow
+                                            filled -> QuarrelOlive
                                             else -> MaterialTheme.colorScheme.surfaceVariant
                                         }
                                     )
                                     .border(
                                         width = 1.5.dp,
-                                        color = if (filled) SnapYellow else MaterialTheme.colorScheme.outline,
+                                        color = if (filled) QuarrelOlive else MaterialTheme.colorScheme.outline,
                                         shape = CircleShape
                                     )
                             )
@@ -318,7 +318,7 @@ fun AppLockScreen(
                         onClick = { triggerBiometric() },
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
-                        Text("Déverrouiller maintenant", color = SnapYellow, fontWeight = FontWeight.Bold)
+                        Text("Déverrouiller maintenant", color = QuarrelOlive, fontWeight = FontWeight.Bold)
                     }
                 }
             }

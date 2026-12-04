@@ -87,6 +87,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.identity.BiometricLockHelper
 import com.example.data.identity.LocalIdentity
@@ -111,6 +112,7 @@ import com.example.ui.theme.WarmCoral
 @Composable
 fun ServersScreen(
     identity: LocalIdentity?,
+    isSelfOnline: Boolean,
     savedAccounts: List<SavedAccountSummary>,
     servers: List<ServerEntity>,
     approvedPeers: List<PeerEntity>,
@@ -130,6 +132,7 @@ fun ServersScreen(
     onToggleShareActivityStatus: (Boolean) -> Unit,
     onToggleShowStreaksAndScore: (Boolean) -> Unit,
     onToggleShareLocation: (Boolean) -> Unit,
+    onToggleSharePreciseLocation: (Boolean) -> Unit,
     onToggleShowMapFeature: (Boolean) -> Unit,
     onToggleEnableExternalFilters: (Boolean) -> Unit,
     onTogglePublicDirectory: (Boolean) -> Unit,
@@ -277,8 +280,8 @@ fun ServersScreen(
                                     name = identity.displayName,
                                     peerId = identity.peerId,
                                     avatarPath = identity.avatarPath,
-                                    isOnline = true,
-                                    presenceStatus = if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                    isOnline = isSelfOnline,
+                                    presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
                                     size = 46.dp
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
@@ -290,10 +293,10 @@ fun ServersScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = if (identity.displayHandle.isNotBlank()) {
-                                            "${identity.displayName} • ${identity.displayHandle}"
+                                        text = if (identity.normalizedHandle.isNotBlank()) {
+                                            "${identity.displayName} • ${identity.normalizedHandle}"
                                         } else {
-                                            "${identity.displayName} • Sans @ public"
+                                            "${identity.displayName} • Sans nom d'utilisateur"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -402,7 +405,7 @@ fun ServersScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = acct.displayHandle.ifBlank { "Sans @ public" },
+                                                    text = acct.displayHandle.removePrefix("@").ifBlank { "Sans nom d'utilisateur" },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -818,8 +821,8 @@ fun ServersScreen(
                             }
 
                             FeatureToggleRow(
-                                title = "Pseudo public (@)",
-                                subtitle = "Permet d’avoir un @ sur ton profil",
+                                title = "Nom d'utilisateur",
+                                subtitle = "Permet d’avoir un nom d'utilisateur sur ton profil",
                                 checked = identity.useHandle,
                                 testTag = "toggle_use_handle",
                                 onCheckedChange = onToggleUseHandle
@@ -827,7 +830,7 @@ fun ServersScreen(
 
                             FeatureToggleRow(
                                 title = "Trouvable dans la recherche",
-                                subtitle = "Désactivé = profil discret (ajout par QR code ou lien)",
+                                subtitle = "Activé automatiquement avec un nom d'utilisateur • Désactivé = QR code ou lien",
                                 checked = identity.publicDirectoryEnabled && identity.useHandle,
                                 enabled = identity.useHandle,
                                 testTag = "toggle_public_directory",
@@ -865,6 +868,15 @@ fun ServersScreen(
                                 enabled = identity.showMapFeature,
                                 testTag = "toggle_share_location",
                                 onCheckedChange = onToggleShareLocation
+                            )
+
+                            FeatureToggleRow(
+                                title = "Localisation précise (GPS)",
+                                subtitle = "Activé = position GPS exacte • Désactivé = ville approximative",
+                                checked = identity.sharePreciseLocation && identity.shareLocation,
+                                enabled = identity.showMapFeature && identity.shareLocation,
+                                testTag = "toggle_share_precise_location",
+                                onCheckedChange = onToggleSharePreciseLocation
                             )
 
                             FeatureToggleRow(
@@ -1274,6 +1286,61 @@ fun ServersScreen(
                     }
                 }
             }
+
+            item(key = "about_quarrel_card") {
+                Card(
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.about_quarrel_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.quarrel_privacy_tagline),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.testTag("settings_semver_badge")
+                        ) {
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1288,7 +1355,7 @@ fun ServersScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Choisis un code PIN à 4 chiffres pour verrouiller Nexo.",
+                        text = "Choisis un code PIN à 4 chiffres pour verrouiller Quarrel.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

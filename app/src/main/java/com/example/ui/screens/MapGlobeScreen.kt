@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
+import android.os.CancellationSignal
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -29,12 +30,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.LocationOff
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,10 +46,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,7 +64,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import android.os.CancellationSignal
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import com.example.data.identity.LocalIdentity
@@ -78,6 +82,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import kotlin.coroutines.resume
+import kotlin.math.round
+
+private const val NEIGHBORHOOD_ZOOM = 13.2f
 
 @Composable
 fun MapGlobeScreen(
@@ -85,6 +92,7 @@ fun MapGlobeScreen(
     peers: List<PeerEntity>,
     onUpdateMyLocation: (lat: Double?, lon: Double?, label: String) -> Unit,
     onToggleShareLocation: (Boolean) -> Unit,
+    onToggleSharePreciseLocation: (Boolean) -> Unit,
     onOpenPeerProfile: (PeerEntity) -> Unit,
     onOpenSettings: () -> Unit,
     onShowFeedback: (String) -> Unit,
@@ -95,31 +103,66 @@ fun MapGlobeScreen(
 
     var focusLat by remember { mutableStateOf(identity.myLatitude ?: 48.8566) }
     var focusLon by remember { mutableStateOf(identity.myLongitude ?: 2.3522) }
+    var focusZoom by remember { mutableFloatStateOf(4.2f) }
+    var focusTrigger by remember { mutableIntStateOf(0) }
+    var zoomInTrigger by remember { mutableIntStateOf(0) }
+    var zoomOutTrigger by remember { mutableIntStateOf(0) }
+    var selectedFriendId by remember { mutableStateOf<String?>(null) }
 
-    fun resolveApproxLocation() {
+    fun hasCoarsePerm(): Boolean = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_COARSE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+
+    fun hasFinePerm(): Boolean = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+
+    fun resolveMyLocation(precise: Boolean = identity.sharePreciseLocation) {
         scope.launch {
-            val loc = withContext(Dispatchers.IO) { readBestApproxLocation(context) }
+            val useFine = precise && hasFinePerm()
+            val loc = withContext(Dispatchers.IO) { readBestLocation(context, useFine) }
             if (loc != null) {
-                val city = withContext(Dispatchers.IO) { reverseCityLabel(context, loc.latitude, loc.longitude) }
+                val finalLat = if (useFine) loc.latitude else round(loc.latitude / 0.015) * 0.015
+                val finalLon = if (useFine) loc.longitude else round(loc.longitude / 0.015) * 0.015
+                val label = withContext(Dispatchers.IO) {
+                    reverseLocationLabel(context, finalLat, finalLon, useFine)
+                }
                 onToggleShareLocation(true)
-                onUpdateMyLocation(loc.latitude, loc.longitude, city)
-                focusLat = loc.latitude
-                focusLon = loc.longitude
-                onShowFeedback("Position partagée : $city")
+                onUpdateMyLocation(finalLat, finalLon, label)
+                focusLat = finalLat
+                focusLon = finalLon
+                focusZoom = NEIGHBORHOOD_ZOOM
+                focusTrigger++
+                onShowFeedback(
+                    if (useFine) "Position précise partagée : $label" else "Position approximative partagée : $label"
+                )
             } else {
                 onShowFeedback("Position du téléphone introuvable. Active le GPS ou le Wi‑Fi.")
             }
         }
     }
 
+    var pendingPreciseRequest by remember { mutableStateOf(false) }
     val locationPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            resolveApproxLocation()
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val fineGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true || hasFinePerm()
+        val coarseGranted = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true || fineGranted || hasCoarsePerm()
+        if (coarseGranted) {
+            val wantPrecise = pendingPreciseRequest || identity.sharePreciseLocation
+            if (wantPrecise && !fineGranted) {
+                onToggleSharePreciseLocation(false)
+                onShowFeedback("Localisation précise refusée : mode approximatif utilisé.")
+            } else if (pendingPreciseRequest && fineGranted) {
+                onToggleSharePreciseLocation(true)
+            }
+            resolveMyLocation(precise = wantPrecise && fineGranted)
         } else {
             onShowFeedback("Autorise la localisation pour afficher ta position sur la carte.")
         }
+        pendingPreciseRequest = false
     }
 
     val friendPins = remember(peers, identity) {
@@ -158,19 +201,23 @@ fun MapGlobeScreen(
     }
 
     val peerById = remember(peers) { peers.associateBy { it.peerId } }
+    val selectedFriend = selectedFriendId?.let { peerById[it] }
 
     Box(modifier = modifier.fillMaxSize()) {
         WorldGlobeView(
             pins = friendPins,
             focusLat = focusLat,
             focusLon = focusLon,
+            focusZoom = focusZoom,
+            focusTrigger = focusTrigger,
+            zoomInTrigger = zoomInTrigger,
+            zoomOutTrigger = zoomOutTrigger,
             onPinClick = { pin ->
-                if (!pin.isMe) {
-                    peerById[pin.id]?.let(onOpenPeerProfile)
-                } else {
-                    focusLat = pin.lat
-                    focusLon = pin.lon
-                }
+                focusLat = pin.lat
+                focusLon = pin.lon
+                focusZoom = NEIGHBORHOOD_ZOOM
+                focusTrigger++
+                selectedFriendId = if (pin.isMe) null else pin.id
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -216,14 +263,16 @@ fun MapGlobeScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     IconButton(
                         onClick = {
-                            val hasPerm = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.ACCESS_COARSE_LOCATION
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (hasPerm) {
-                                resolveApproxLocation()
+                            if (hasCoarsePerm() || hasFinePerm()) {
+                                resolveMyLocation(identity.sharePreciseLocation)
                             } else {
-                                locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                pendingPreciseRequest = identity.sharePreciseLocation
+                                locationPermLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
                             }
                         },
                         modifier = Modifier
@@ -261,10 +310,206 @@ fun MapGlobeScreen(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (identity.shareLocation) Icons.Filled.LocationOn else Icons.Filled.LocationOff,
+                                contentDescription = null,
+                                tint = if (identity.shareLocation) CyberEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = if (identity.shareLocation) {
+                                        "Visible : ${identity.myLocationLabel.ifBlank { "Position active" }}"
+                                    } else {
+                                        "Position masquée"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (identity.shareLocation) {
+                                        if (identity.sharePreciseLocation) "Localisation précise (GPS)" else "Localisation approximative (ville)"
+                                    } else {
+                                        "Active pour partager ta position avec tes amis"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = identity.shareLocation,
+                            onCheckedChange = { enabled ->
+                                if (enabled && (identity.myLatitude == null || identity.myLongitude == null)) {
+                                    if (hasCoarsePerm() || hasFinePerm()) {
+                                        resolveMyLocation(identity.sharePreciseLocation)
+                                    } else {
+                                        pendingPreciseRequest = identity.sharePreciseLocation
+                                        locationPermLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                                Manifest.permission.ACCESS_COARSE_LOCATION
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    onToggleShareLocation(enabled)
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = CyberEmerald,
+                                checkedThumbColor = SnapYellowInk
+                            ),
+                            modifier = Modifier.testTag("map_ghost_mode_switch")
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val approxSelected = !identity.sharePreciseLocation
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (approxSelected) SnapYellow.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (approxSelected) BorderStroke(1.dp, SnapYellow.copy(alpha = 0.7f)) else null,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    onToggleSharePreciseLocation(false)
+                                    if (identity.shareLocation && (hasCoarsePerm() || hasFinePerm())) {
+                                        resolveMyLocation(precise = false)
+                                    }
+                                }
+                                .testTag("map_approx_location_chip")
+                        ) {
+                            Text(
+                                text = "Ville (approx.)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (approxSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (approxSelected) SnapYellow else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+
+                        val preciseSelected = identity.sharePreciseLocation
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (preciseSelected) CyberEmerald.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (preciseSelected) BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.8f)) else null,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    if (hasFinePerm()) {
+                                        onToggleSharePreciseLocation(true)
+                                        if (identity.shareLocation) {
+                                            resolveMyLocation(precise = true)
+                                        }
+                                    } else {
+                                        pendingPreciseRequest = true
+                                        locationPermLauncher.launch(
+                                            arrayOf(
+                                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                                Manifest.permission.ACCESS_COARSE_LOCATION
+                                            )
+                                        )
+                                    }
+                                }
+                                .testTag("map_precise_location_chip")
+                        ) {
+                            Text(
+                                text = "Précise (GPS)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (preciseSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (preciseSelected) CyberEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Compact vertical +/- zoom buttons in top-right right below the settings/location card
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.align(Alignment.TopEnd)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clickable { zoomInTrigger++ }
+                                .testTag("map_zoom_in_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = "Zoom avant",
+                                tint = SnapYellow,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.width(24.dp),
+                            color = Color.White.copy(alpha = 0.12f)
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clickable { zoomOutTrigger++ }
+                                .testTag("map_zoom_out_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Remove,
+                                contentDescription = "Zoom arrière",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (selectedFriend != null) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 142.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -273,57 +518,56 @@ fun MapGlobeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = if (identity.shareLocation) Icons.Filled.LocationOn else Icons.Filled.LocationOff,
-                            contentDescription = null,
-                            tint = if (identity.shareLocation) CyberEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
+                        PeerAvatar(
+                            name = selectedFriend.displayName,
+                            peerId = selectedFriend.peerId,
+                            size = 36.dp,
+                            avatarPath = selectedFriend.avatarPath,
+                            isOnline = selectedFriend.isOnline
                         )
                         Column {
                             Text(
-                                text = if (identity.shareLocation) {
-                                    "Visible : ${identity.myLocationLabel.ifBlank { "Position active" }}"
-                                } else {
-                                    "Position masquée"
-                                },
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                text = selectedFriend.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (identity.shareLocation) {
-                                    "Position automatique de ton téléphone"
-                                } else {
-                                    "Active pour partager ta position avec tes amis"
-                                },
+                                text = selectedFriend.locationLabel.ifBlank { "Zone quartier" },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = CyberEmerald,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    Switch(
-                        checked = identity.shareLocation,
-                        onCheckedChange = { enabled ->
-                            if (enabled && (identity.myLatitude == null || identity.myLongitude == null)) {
-                                val hasPerm = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (hasPerm) {
-                                    resolveApproxLocation()
-                                } else {
-                                    locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
-                                }
-                            } else {
-                                onToggleShareLocation(enabled)
-                            }
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedTrackColor = CyberEmerald,
-                            checkedThumbColor = SnapYellowInk
-                        ),
-                        modifier = Modifier.testTag("map_ghost_mode_switch")
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = SnapYellow.copy(alpha = 0.2f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onOpenPeerProfile(selectedFriend) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = "Profil",
+                                tint = SnapYellow,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Profil",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = SnapYellow
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -346,13 +590,20 @@ fun MapGlobeScreen(
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                        border = if (hasLoc) BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.45f)) else null,
+                        border = if (selectedFriendId == friend.peerId) {
+                            BorderStroke(1.5.dp, SnapYellow)
+                        } else if (hasLoc) {
+                            BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.45f))
+                        } else null,
                         modifier = Modifier
                             .clip(RoundedCornerShape(18.dp))
                             .clickable {
                                 if (hasLoc) {
                                     focusLat = friend.latitude!!
                                     focusLon = friend.longitude!!
+                                    focusZoom = NEIGHBORHOOD_ZOOM
+                                    focusTrigger++
+                                    selectedFriendId = friend.peerId
                                 } else {
                                     onOpenPeerProfile(friend)
                                 }
@@ -397,21 +648,37 @@ fun MapGlobeScreen(
 }
 
 @SuppressLint("MissingPermission")
-private suspend fun readBestApproxLocation(context: Context): Location? {
+private suspend fun readBestLocation(context: Context, precise: Boolean): Location? {
     val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
-    val providers = listOf(
-        LocationManager.NETWORK_PROVIDER,
-        LocationManager.PASSIVE_PROVIDER,
-        LocationManager.GPS_PROVIDER
-    )
+    val providers = if (precise) {
+        listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )
+    } else {
+        listOf(
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER,
+            LocationManager.GPS_PROVIDER
+        )
+    }
+    var best: Location? = null
     for (p in providers) {
         val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull()
-        if (loc != null) return loc
+        if (loc != null) {
+            if (!precise || loc.provider == LocationManager.GPS_PROVIDER || loc.accuracy <= 60f) {
+                return loc
+            }
+            if (best == null || loc.accuracy < best.accuracy) {
+                best = loc
+            }
+        }
     }
     val activeProvider = providers.firstOrNull { p ->
         runCatching { lm.isProviderEnabled(p) }.getOrDefault(false)
-    } ?: return null
-    return withTimeoutOrNull(3500L) {
+    } ?: return best
+    return withTimeoutOrNull(4000L) {
         suspendCancellableCoroutine { cont ->
             val signal = CancellationSignal()
             cont.invokeOnCancellation { signal.cancel() }
@@ -422,23 +689,42 @@ private suspend fun readBestApproxLocation(context: Context): Location? {
                     signal,
                     ContextCompat.getMainExecutor(context)
                 ) { location ->
-                    if (cont.isActive) cont.resume(location)
+                    if (cont.isActive) cont.resume(location ?: best)
                 }
             }.onFailure {
-                if (cont.isActive) cont.resume(null)
+                if (cont.isActive) cont.resume(best)
             }
         }
-    }
+    } ?: best
 }
 
 @Suppress("DEPRECATION")
-private fun reverseCityLabel(context: Context, lat: Double, lon: Double): String {
+private fun reverseLocationLabel(
+    context: Context,
+    lat: Double,
+    lon: Double,
+    precise: Boolean
+): String {
     return runCatching {
         val geocoder = Geocoder(context, Locale.FRANCE)
         val list = geocoder.getFromLocation(lat, lon, 1)
         val addr = list?.firstOrNull()
-        addr?.locality ?: addr?.adminArea ?: String.format(Locale.US, "%.2f, %.2f", lat, lon)
+        if (precise && addr != null) {
+            val street = listOfNotNull(addr.subThoroughfare, addr.thoroughfare)
+                .joinToString(" ")
+                .ifBlank { addr.subLocality ?: "" }
+            val city = addr.locality ?: addr.adminArea ?: ""
+            listOf(street, city).filter { it.isNotBlank() }.joinToString(", ")
+                .ifBlank { String.format(Locale.US, "%.5f, %.5f", lat, lon) }
+        } else {
+            addr?.locality ?: addr?.adminArea ?: String.format(Locale.US, "%.2f, %.2f", lat, lon)
+        }
     }.getOrElse {
-        String.format(Locale.US, "%.2f, %.2f", lat, lon)
+        if (precise) {
+            String.format(Locale.US, "%.5f, %.5f", lat, lon)
+        } else {
+            String.format(Locale.US, "%.2f, %.2f", lat, lon)
+        }
     }
 }
+

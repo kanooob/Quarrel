@@ -659,7 +659,7 @@ fun ChatDetailScreen(
                         tint = MaterialTheme.colorScheme.onSurface,
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Message Nexo", msg.text))
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Message Quarrel", msg.text))
                             onShowFeedback("Message copié !")
                             selectedMessageForActions = null
                         }

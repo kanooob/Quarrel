@@ -106,7 +106,7 @@ class NostrRelayClient(
         return@withContext handshake.map {
             nip11Info ?: RelayInfo(
                 name = normalized.removePrefix("wss://").removePrefix("ws://"),
-                description = "Relais privé chiffré (NIP-04 / Nexo)"
+                description = "Relais privé chiffré (NIP-04 / Quarrel)"
             )
         }
     }
@@ -298,6 +298,8 @@ class NostrRelayClient(
         val normalized = normalizeRelayUrl(relayUrl)
         val done = CompletableDeferred<Result<List<NostrDirectoryProfile>>>()
         val subExact = "nx_chk_${UUID.randomUUID().toString().take(8)}"
+        val subDir = "nx_chd_${UUID.randomUUID().toString().take(8)}"
+        val pendingSubs = mutableSetOf(subExact, subDir)
         val profilesByPub = linkedMapOf<String, NostrDirectoryProfile>()
 
         val request = Request.Builder().url(normalized).build()
@@ -312,7 +314,17 @@ class NostrRelayClient(
                         put("limit", 25)
                     })
                 }
+                val dirReq = JSONArray().apply {
+                    put("REQ")
+                    put(subDir)
+                    put(JSONObject().apply {
+                        put("kinds", JSONArray(listOf(30078)))
+                        put("#t", JSONArray(listOf("nexo-dir")))
+                        put("limit", 60)
+                    })
+                }
                 webSocket.send(exactReq.toString())
+                webSocket.send(dirReq.toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -332,9 +344,13 @@ class NostrRelayClient(
                             }
                         }
                         "EOSE", "CLOSED" -> {
-                            if (!done.isCompleted) {
-                                done.complete(Result.success(profilesByPub.values.toList()))
-                                webSocket.close(1000, "done")
+                            val subId = arr.optString(1)
+                            synchronized(pendingSubs) {
+                                pendingSubs.remove(subId)
+                                if (pendingSubs.isEmpty() && !done.isCompleted) {
+                                    done.complete(Result.success(profilesByPub.values.toList()))
+                                    webSocket.close(1000, "done")
+                                }
                             }
                         }
                     }

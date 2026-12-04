@@ -95,6 +95,18 @@ class ExampleRobolectricTest {
                 db.peerDao().deletePeer("grp_1")
                 assertNull(db.peerDao().getPeerById("grp_1"))
                 assertNull(db.chatMessageDao().getMessageById("m_reply_img"))
+
+                val friend = PeerEntity(
+                    peerId = "friend_1",
+                    displayName = "npub1abc…",
+                    publicKeyBase64 = "pk"
+                )
+                db.peerDao().upsertPeer(friend)
+                assertFalse(db.peerDao().getPeerById("friend_1")!!.hasCustomNickname)
+                db.peerDao().updatePeerDisplayName("friend_1", "Camille", true)
+                val updatedFriend = db.peerDao().getPeerById("friend_1")
+                assertEquals("Camille", updatedFriend?.displayName)
+                assertTrue(updatedFriend?.hasCustomNickname == true)
             }
         } finally {
             db.close()

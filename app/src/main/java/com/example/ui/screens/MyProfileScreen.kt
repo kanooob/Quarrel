@@ -58,6 +58,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -72,6 +73,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,15 +107,18 @@ import com.example.ui.theme.SnapYellow
 import com.example.ui.theme.SnapYellowInk
 import com.example.ui.theme.WarmCoral
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
 
 private val PROFILE_ACTIVITY_TYPES = listOf(
     ActivityType.NONE,
+    ActivityType.GAMING,
     ActivityType.MUSIC,
     ActivityType.VIDEO,
-    ActivityType.GAMING,
+    ActivityType.STREAMING,
+    ActivityType.COMPETING,
     ActivityType.CHILL,
     ActivityType.WORK
 )
@@ -121,13 +126,16 @@ private val PROFILE_ACTIVITY_TYPES = listOf(
 @Composable
 fun MyProfileScreen(
     identity: LocalIdentity,
+    isSelfOnline: Boolean,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit,
     onUpdateDisplayName: (String) -> Unit,
-    onUpdateHandle: (String) -> Unit,
+    onCheckHandleAvailability: (rawHandle: String, onResult: (Result<String>) -> Unit) -> Unit,
+    onUpdateHandle: (rawHandle: String, onResult: (Result<String>) -> Unit) -> Unit,
     onToggleUseHandle: (Boolean) -> Unit,
     onSaveProfilePhoto: (Bitmap) -> Unit,
     onSetActivityStatus: (type: String, detail: String) -> Unit,
+    onSetRichActivityStatus: (type: String, appName: String, details: String, state: String, withTimer: Boolean) -> Unit,
     onToggleAutoDetectAudio: (Boolean) -> Unit,
     onConnectDiscordByUserId: (String) -> Unit,
     onRefreshDiscordAndAudio: () -> Unit,
@@ -144,13 +152,42 @@ fun MyProfileScreen(
 
     var pseudoEdit by remember(identity.displayName) { mutableStateOf(identity.displayName) }
     var handleEdit by remember(identity.handle) { mutableStateOf(identity.normalizedHandle) }
+    var handleError by remember { mutableStateOf<String?>(null) }
+    var handleAvailableNotice by remember { mutableStateOf<String?>(null) }
+    var isCheckingHandle by remember { mutableStateOf(false) }
     var showNsec by remember { mutableStateOf(false) }
     var showImportNsecDialog by remember { mutableStateOf(false) }
     var showDiscordDialog by remember { mutableStateOf(false) }
     var selectedActivityType by remember(identity.activityType) { mutableStateOf(identity.activityType) }
-    var activityDetailEdit by remember(identity.activityDetail) { mutableStateOf(identity.activityDetail) }
+    var activityAppEdit by remember(identity.activityDetail) { mutableStateOf(identity.activityParts.appName) }
+    var activityDetailEdit by remember(identity.activityDetail) { mutableStateOf(identity.activityParts.details) }
+    var activityStateEdit by remember(identity.activityDetail) { mutableStateOf(identity.activityParts.state) }
+    var activityWithTimer by remember(identity.activityDetail) {
+        mutableStateOf(identity.activityParts.startedAt > 0L || identity.activityType == ActivityType.NONE)
+    }
     var hasNotifPermission by remember {
         mutableStateOf(NexoNotificationHelper.hasNotificationPermission(context))
+    }
+
+    LaunchedEffect(handleEdit, identity.normalizedHandle, identity.useHandle) {
+        handleError = null
+        handleAvailableNotice = null
+        val trimmed = handleEdit.trim().removePrefix("@")
+        if (!identity.useHandle || trimmed.isBlank() || trimmed.equals(identity.normalizedHandle, ignoreCase = true)) {
+            return@LaunchedEffect
+        }
+        delay(450L)
+        isCheckingHandle = true
+        onCheckHandleAvailability(trimmed) { res ->
+            isCheckingHandle = false
+            res.onSuccess { norm ->
+                handleError = null
+                handleAvailableNotice = "Nom d'utilisateur « $norm » disponible"
+            }.onFailure { err ->
+                handleAvailableNotice = null
+                handleError = err.message ?: "Ce nom d'utilisateur est déjà pris."
+            }
+        }
     }
 
     val mediaNotifPermissionLauncher = rememberLauncherForActivityResult(
@@ -301,7 +338,7 @@ fun MyProfileScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "NexoScore",
+                                    text = "Score Quarrel",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -346,8 +383,8 @@ fun MyProfileScreen(
                                     name = identity.displayName,
                                     peerId = identity.peerId,
                                     avatarPath = identity.avatarPath,
-                                    isOnline = true,
-                                    presenceStatus = if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                    isOnline = isSelfOnline,
+                                    presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
                                     size = 58.dp
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
@@ -359,9 +396,13 @@ fun MyProfileScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = identity.displayHandle.ifBlank { "Profil discret (QR code ou lien)" },
+                                        text = if (identity.normalizedHandle.isNotBlank()) {
+                                            "Nom d'utilisateur : ${identity.normalizedHandle}"
+                                        } else {
+                                            "Profil discret (QR code ou lien)"
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (identity.displayHandle.isNotBlank()) {
+                                        color = if (identity.normalizedHandle.isNotBlank()) {
                                             OlivePrimaryLight
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -465,14 +506,14 @@ fun MyProfileScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                 Text(
-                                    text = "Pseudo public (@)",
+                                    text = "Nom d'utilisateur",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = if (identity.useHandle) {
-                                        "Activé • Tes amis peuvent te trouver via ton @"
+                                        "Activé • Tes amis peuvent te trouver automatiquement par nom d'utilisateur"
                                     } else {
                                         "Désactivé • Ajout uniquement par QR code ou lien"
                                     },
@@ -499,24 +540,40 @@ fun MyProfileScreen(
                             ) {
                                 OutlinedTextField(
                                     value = handleEdit,
-                                    onValueChange = { if (it.length <= 25) handleEdit = it.removePrefix("@") },
-                                    label = { Text("Mon @ unique") },
-                                    leadingIcon = {
-                                        Text(
-                                            text = "@",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = OlivePrimaryLight
-                                        )
+                                    onValueChange = {
+                                        if (it.length <= 25) {
+                                            handleEdit = it.removePrefix("@")
+                                            handleError = null
+                                            handleAvailableNotice = null
+                                        }
                                     },
+                                    label = { Text("Mon nom d'utilisateur") },
+                                    placeholder = { Text("camille.b") },
                                     singleLine = true,
+                                    isError = handleError != null,
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("profile_handle_input"),
                                     shape = RoundedCornerShape(16.dp)
                                 )
                                 IconButton(
-                                    onClick = { onUpdateHandle(handleEdit) },
+                                    enabled = !isCheckingHandle && handleEdit.isNotBlank(),
+                                    onClick = {
+                                        isCheckingHandle = true
+                                        handleError = null
+                                        handleAvailableNotice = null
+                                        onUpdateHandle(handleEdit) { res ->
+                                            isCheckingHandle = false
+                                            res.onSuccess { norm ->
+                                                handleEdit = norm
+                                                handleError = null
+                                                handleAvailableNotice = "Nom d'utilisateur « $norm » enregistré !"
+                                            }.onFailure { err ->
+                                                handleAvailableNotice = null
+                                                handleError = err.message ?: "Ce nom d'utilisateur est déjà pris."
+                                            }
+                                        }
+                                    },
                                     modifier = Modifier
                                         .size(46.dp)
                                         .clip(CircleShape)
@@ -524,16 +581,40 @@ fun MyProfileScreen(
                                         .minimumInteractiveComponentSize()
                                         .testTag("profile_save_handle_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Edit,
-                                        contentDescription = "Enregistrer mon @",
-                                        tint = SnapYellowInk,
-                                        modifier = Modifier.size(19.dp)
-                                    )
+                                    if (isCheckingHandle) {
+                                        CircularProgressIndicator(
+                                            color = SnapYellowInk,
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Filled.Edit,
+                                            contentDescription = "Vérifier et enregistrer le nom d'utilisateur",
+                                            tint = SnapYellowInk,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
                                 }
                             }
 
-                            if (identity.displayHandle.isNotBlank()) {
+                            if (handleError != null) {
+                                Text(
+                                    text = handleError!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = WarmCoral,
+                                    modifier = Modifier.testTag("profile_handle_error_text")
+                                )
+                            } else if (handleAvailableNotice != null) {
+                                Text(
+                                    text = handleAvailableNotice!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CyberEmerald,
+                                    modifier = Modifier.testTag("profile_handle_available_text")
+                                )
+                            }
+
+                            if (identity.normalizedHandle.isNotBlank()) {
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -546,12 +627,12 @@ fun MyProfileScreen(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = "Mon @ à partager",
+                                                text = "Mon nom d'utilisateur à partager",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                             Text(
-                                                text = identity.displayHandle,
+                                                text = identity.normalizedHandle,
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 color = OlivePrimaryLight
@@ -559,14 +640,14 @@ fun MyProfileScreen(
                                         }
                                         IconButton(
                                             onClick = {
-                                                copyProfileText(context, "Identifiant Nexo", identity.displayHandle)
-                                                onShowFeedback("Identifiant ${identity.displayHandle} copié !")
+                                                copyProfileText(context, "Nom d'utilisateur Quarrel", identity.normalizedHandle)
+                                                onShowFeedback("Nom d'utilisateur ${identity.normalizedHandle} copié !")
                                             },
                                             modifier = Modifier.minimumInteractiveComponentSize()
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.ContentCopy,
-                                                contentDescription = "Copier mon @",
+                                                contentDescription = "Copier mon nom d'utilisateur",
                                                 tint = OlivePrimaryLight,
                                                 modifier = Modifier.size(18.dp)
                                             )
@@ -602,7 +683,7 @@ fun MyProfileScreen(
                                 }
                                 IconButton(
                                     onClick = {
-                                        copyProfileText(context, "Code ami Nexo", identity.nostrNpub)
+                                        copyProfileText(context, "Code ami Quarrel", identity.nostrNpub)
                                         onShowFeedback("Code ami copié !")
                                     },
                                     modifier = Modifier.minimumInteractiveComponentSize()
@@ -655,7 +736,7 @@ fun MyProfileScreen(
                                 }
                                 IconButton(
                                     onClick = {
-                                        copyProfileText(context, "Clé secrète Nexo", identity.nostrNsec)
+                                        copyProfileText(context, "Clé secrète Quarrel", identity.nostrNsec)
                                         onShowFeedback("Clé secrète copiée")
                                     },
                                     modifier = Modifier.minimumInteractiveComponentSize()
@@ -767,7 +848,7 @@ fun MyProfileScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Statut d’activité & Discord",
+                                text = "Statut d’activité (Kizzy) & Discord",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -796,7 +877,9 @@ fun MyProfileScreen(
                                     onClick = {
                                         selectedActivityType = type
                                         if (type == ActivityType.NONE) {
+                                            activityAppEdit = ""
                                             activityDetailEdit = ""
+                                            activityStateEdit = ""
                                             onSetActivityStatus(ActivityType.NONE, "")
                                         }
                                     },
@@ -811,40 +894,72 @@ fun MyProfileScreen(
                         }
 
                         if (selectedActivityType != ActivityType.NONE) {
+                            OutlinedTextField(
+                                value = activityAppEdit,
+                                onValueChange = { if (it.length <= 40) activityAppEdit = it },
+                                label = { Text("Application / Jeu (ex : Spotify, Minecraft…)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("activity_app_input"),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+
+                            OutlinedTextField(
+                                value = activityDetailEdit,
+                                onValueChange = { if (it.length <= 64) activityDetailEdit = it },
+                                label = { Text("Titre / Activité (détails)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("activity_detail_input"),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+
+                            OutlinedTextField(
+                                value = activityStateEdit,
+                                onValueChange = { if (it.length <= 56) activityStateEdit = it },
+                                label = { Text("Artiste, mode ou état (optionnel)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("activity_state_input"),
+                                shape = RoundedCornerShape(14.dp)
+                            )
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                OutlinedTextField(
-                                    value = activityDetailEdit,
-                                    onValueChange = { if (it.length <= 80) activityDetailEdit = it },
-                                    label = { Text("Titre du média, chanson ou jeu…") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("activity_detail_input"),
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                                Button(
-                                    onClick = { onSetActivityStatus(selectedActivityType, activityDetailEdit) },
-                                    shape = RoundedCornerShape(50),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = SnapYellow,
-                                        contentColor = SnapYellowInk
-                                    ),
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("save_activity_button")
-                                ) {
-                                    Text("OK", fontWeight = FontWeight.Bold)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Chrono en direct (timestamps)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Affiche le temps écoulé comme Kizzy / Discord",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
+                                Switch(
+                                    checked = activityWithTimer,
+                                    onCheckedChange = { activityWithTimer = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedTrackColor = SnapBlue,
+                                        checkedThumbColor = SnapYellowInk
+                                    )
+                                )
                             }
 
                             val mediaPresets = when (selectedActivityType) {
                                 ActivityType.MUSIC -> listOf("Spotify", "Apple Music", "Deezer", "YouTube Music")
-                                ActivityType.VIDEO -> listOf("YouTube", "Netflix", "Twitch", "Prime Video")
-                                ActivityType.GAMING -> listOf("Valorant", "Minecraft", "Fortnite", "GTA V")
+                                ActivityType.VIDEO -> listOf("YouTube", "Netflix", "Twitch", "Crunchyroll")
+                                ActivityType.GAMING -> listOf("Minecraft", "Valorant", "Fortnite", "GTA V")
+                                ActivityType.STREAMING -> listOf("Twitch", "YouTube Live", "Kick")
+                                ActivityType.COMPETING -> listOf("Tournoi", "Classé", "Clash")
                                 else -> emptyList()
                             }
                             if (mediaPresets.isNotEmpty()) {
@@ -856,15 +971,44 @@ fun MyProfileScreen(
                                 ) {
                                     mediaPresets.forEach { preset ->
                                         FilterChip(
-                                            selected = activityDetailEdit.equals(preset, ignoreCase = true),
+                                            selected = activityAppEdit.equals(preset, ignoreCase = true),
                                             onClick = {
-                                                activityDetailEdit = preset
-                                                onSetActivityStatus(selectedActivityType, preset)
+                                                activityAppEdit = preset
+                                                onSetRichActivityStatus(
+                                                    selectedActivityType,
+                                                    preset,
+                                                    activityDetailEdit,
+                                                    activityStateEdit,
+                                                    activityWithTimer
+                                                )
                                             },
                                             label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
                                         )
                                     }
                                 }
+                            }
+
+                            Button(
+                                onClick = {
+                                    onSetRichActivityStatus(
+                                        selectedActivityType,
+                                        activityAppEdit,
+                                        activityDetailEdit,
+                                        activityStateEdit,
+                                        activityWithTimer
+                                    )
+                                },
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SnapYellow,
+                                    contentColor = SnapYellowInk
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("save_activity_button")
+                            ) {
+                                Text("Appliquer le statut d’activité", fontWeight = FontWeight.Bold)
                             }
                         }
 
@@ -893,12 +1037,12 @@ fun MyProfileScreen(
                                     )
                                     Column {
                                         Text(
-                                            text = "Détecter la lecture audio",
+                                            text = "Détection auto média & jeux",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                         Text(
-                                            text = "Met automatiquement ton statut en écoute lors d’une lecture média",
+                                            text = "Met à jour ton statut et te met en ligne pendant la lecture",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -956,7 +1100,7 @@ fun MyProfileScreen(
                                                 text = if (identity.discordUserId.isNotBlank()) {
                                                     "Synchronisation d’activité & pastille active"
                                                 } else {
-                                                    "Affiche ton jeu, musique ou statut Discord sur Nexo"
+                                                    "Affiche ton jeu, musique ou statut Discord sur Quarrel"
                                                 },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant

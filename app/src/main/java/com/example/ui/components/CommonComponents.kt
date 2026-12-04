@@ -28,7 +28,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,6 +45,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import com.example.R
 import com.example.data.local.ActivityType
 import com.example.p2p.P2pStatus
 import com.example.ui.theme.AmberPulse
@@ -49,16 +57,50 @@ import com.example.ui.theme.DiscordDnd
 import com.example.ui.theme.DiscordGreen
 import com.example.ui.theme.DiscordIdle
 import com.example.ui.theme.DiscordOfflineGray
-import com.example.ui.theme.OlivePrimary
-import com.example.ui.theme.OlivePrimaryLight
-import com.example.ui.theme.SnapBlue
-import com.example.ui.theme.SnapYellow
-import com.example.ui.theme.SnapYellowInk
+import com.example.ui.theme.QuarrelCyan
+import com.example.ui.theme.QuarrelOlive
+import com.example.ui.theme.QuarrelOliveInk
+import com.example.ui.theme.QuarrelOliveLight
+import com.example.ui.theme.QuarrelPink
+import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+
+@Composable
+fun QuarrelLogo(
+    size: Dp = 64.dp,
+    showBadge: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    if (showBadge) {
+        Surface(
+            modifier = modifier.size(size),
+            shape = RoundedCornerShape(size * 0.28f),
+            color = Color(0xFF0E1114),
+            border = BorderStroke(1.5.dp, QuarrelOlive.copy(alpha = 0.45f))
+        ) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_quarrel_logo),
+                    contentDescription = "Logo Quarrel",
+                    modifier = Modifier.size(size * 0.62f)
+                )
+            }
+        }
+    } else {
+        Image(
+            painter = painterResource(id = R.drawable.ic_quarrel_logo),
+            contentDescription = "Logo Quarrel",
+            modifier = modifier.size(size)
+        )
+    }
+}
 
 @Composable
 fun PeerAvatar(
@@ -73,11 +115,11 @@ fun PeerAvatar(
     onClick: (() -> Unit)? = null
 ) {
     val palette = listOf(
-        Pair(SnapYellow, Color(0xFFF5B700)),
-        Pair(Color(0xFF0FADFF), Color(0xFF0077E6)),
-        Pair(Color(0xFFF23C57), Color(0xFFD92B52)),
-        Pair(Color(0xFF23E58B), Color(0xFF00A870)),
-        Pair(Color(0xFFB388FF), Color(0xFF7C4DFF))
+        Pair(QuarrelOlive, QuarrelOliveLight),
+        Pair(QuarrelCyan, Color(0xFF3E7B91)),
+        Pair(QuarrelPink, Color(0xFFB53B4B)),
+        Pair(CyberEmerald, Color(0xFF1D9A63)),
+        Pair(Color(0xFF8A7FC4), Color(0xFF645AA0))
     )
     val idx = abs(peerId.hashCode()) % palette.size
     val (c1, c2) = palette[idx]
@@ -86,25 +128,13 @@ fun PeerAvatar(
         .filter { it.isNotBlank() }
         .take(2)
         .joinToString("") { it.first().uppercaseChar().toString() }
-        .ifEmpty { "NX" }
+        .ifEmpty { "QR" }
 
     val avatarFile = avatarPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
 
-    val ringBrush = if (hasStoryRing) {
-        Brush.sweepGradient(listOf(SnapYellow, SnapBlue, Color(0xFFF23C57), SnapYellow))
-    } else null
-
     Box(modifier = Modifier.size(size)) {
-        val contentPadding = if (hasStoryRing) 3.dp else 0.dp
         val innerMod = Modifier
             .fillMaxSize()
-            .let { m ->
-                if (ringBrush != null) {
-                    m.border(2.2.dp, ringBrush, CircleShape).padding(contentPadding)
-                } else {
-                    m
-                }
-            }
             .clip(CircleShape)
             .let { m ->
                 if (onClick != null) m.clickable(onClick = onClick) else m
@@ -119,7 +149,6 @@ fun PeerAvatar(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(CircleShape)
-                        .border(1.5.dp, c1.copy(alpha = 0.55f), CircleShape)
                 )
             } else {
                 Box(
@@ -133,7 +162,7 @@ fun PeerAvatar(
                         Icon(
                             imageVector = Icons.Filled.Group,
                             contentDescription = name,
-                            tint = SnapYellowInk,
+                            tint = QuarrelOliveInk,
                             modifier = Modifier.size(size * 0.52f)
                         )
                     } else {
@@ -141,7 +170,7 @@ fun PeerAvatar(
                             text = initials,
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
-                            color = SnapYellowInk
+                            color = QuarrelOliveInk
                         )
                     }
                 }
@@ -158,7 +187,7 @@ fun PeerAvatar(
                     .background(MaterialTheme.colorScheme.background)
                     .padding(2.dp)
                     .clip(CircleShape)
-                    .background(SnapBlue),
+                    .background(QuarrelCyan),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -258,18 +287,28 @@ fun ActivityStatusPill(
     activityDetail: String,
     modifier: Modifier = Modifier
 ) {
-    val formatted = ActivityType.formatDisplay(activityType, activityDetail)
+    val parsed = remember(activityDetail) { ActivityType.parseRichDetail(activityDetail) }
+    var nowMs by remember(activityDetail) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(parsed.startedAt, activityType) {
+        if (activityType.isNotBlank() && parsed.startedAt > 0L) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(1000L)
+            }
+        }
+    }
+    val formatted = ActivityType.formatDisplay(activityType, activityDetail, nowMs)
     if (formatted.isBlank()) return
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(50),
-        color = SnapBlue.copy(alpha = 0.14f)
+        color = QuarrelCyan.copy(alpha = 0.14f)
     ) {
         Text(
             text = formatted,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
-            color = SnapBlue,
+            color = QuarrelCyan,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -288,7 +327,7 @@ fun ScorePill(
             .clip(RoundedCornerShape(50))
             .let { if (onClick != null) it.clickable(onClick = onClick) else it },
         shape = RoundedCornerShape(50),
-        color = SnapYellow.copy(alpha = 0.18f)
+        color = QuarrelOlive.copy(alpha = 0.20f)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
@@ -297,15 +336,15 @@ fun ScorePill(
         ) {
             Icon(
                 imageVector = Icons.Filled.Bolt,
-                contentDescription = "NexoScore",
-                tint = SnapYellow,
+                contentDescription = "Score Quarrel",
+                tint = QuarrelOliveLight,
                 modifier = Modifier.size(13.dp)
             )
             Text(
                 text = "$score",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
-                color = SnapYellow
+                color = QuarrelOliveLight
             )
         }
     }
@@ -350,7 +389,7 @@ fun P2pStatusStrip(
                     text = when {
                         status.isSyncing -> "Actualisation…"
                         pendingOutboxCount > 0 -> "$pendingOutboxCount message(s) en attente"
-                        isReady -> "Connecté • Privé"
+                        isReady -> "Connecté • Chiffré"
                         else -> "Hors ligne"
                     },
                     style = MaterialTheme.typography.labelMedium,
@@ -370,7 +409,7 @@ fun P2pStatusStrip(
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = "Actualiser",
-                        tint = SnapBlue,
+                        tint = QuarrelCyan,
                         modifier = Modifier.size(19.dp)
                     )
                 }
@@ -383,7 +422,7 @@ fun P2pStatusStrip(
                     Icon(
                         imageVector = Icons.Filled.QrCode2,
                         contentDescription = "Mon QR code",
-                        tint = SnapYellow,
+                        tint = QuarrelOliveLight,
                         modifier = Modifier.size(20.dp)
                     )
                 }

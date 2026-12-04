@@ -113,6 +113,9 @@ class NexoRepository(
     suspend fun setShareLocation(enabled: Boolean) =
         identityStore.setShareLocation(enabled)
 
+    suspend fun setSharePreciseLocation(enabled: Boolean) =
+        identityStore.setSharePreciseLocation(enabled)
+
     suspend fun setShowMapFeature(enabled: Boolean) =
         identityStore.setShowMapFeature(enabled)
 
@@ -249,7 +252,7 @@ class NexoRepository(
         val normHandle = HandleCodec.normalizeHandle(handle)
         val updated = if (existing != null) {
             existing.copy(
-                displayName = displayName.ifBlank { existing.displayName },
+                displayName = if (existing.hasCustomNickname) existing.displayName else displayName.ifBlank { existing.displayName },
                 publicKeyBase64 = publicKeyBase64.ifBlank { existing.publicKeyBase64 },
                 lastHost = host.ifBlank { existing.lastHost },
                 lastPort = if (port > 0) port else existing.lastPort,
@@ -282,7 +285,8 @@ class NexoRepository(
         displayName: String? = null,
         handle: String? = null,
         avatarBytes: ByteArray? = null,
-        isApproved: Boolean = true
+        isApproved: Boolean = true,
+        isCustomNickname: Boolean = false
     ): PeerEntity {
         val normalizedHex = pubHex.lowercase()
         val normHandle = handle?.let { HandleCodec.normalizeHandle(it) } ?: ""
@@ -290,13 +294,20 @@ class NexoRepository(
         val savedAvatarPath = avatarBytes?.let { saveMediaBytes(it, "avatar_${normalizedHex.take(8)}") }
 
         if (existingByHex != null) {
+            val cleanIncoming = displayName?.trim()?.take(28)?.takeIf { it.isNotBlank() }
+            val nextDisplayName = when {
+                isCustomNickname && cleanIncoming != null -> cleanIncoming
+                existingByHex.hasCustomNickname -> existingByHex.displayName
+                cleanIncoming != null -> cleanIncoming
+                else -> existingByHex.displayName
+            }
             val updated = existingByHex.copy(
-                displayName = displayName?.takeIf { it.isNotBlank() } ?: existingByHex.displayName,
+                displayName = nextDisplayName,
                 handle = normHandle.ifBlank { existingByHex.handle },
                 avatarPath = savedAvatarPath ?: existingByHex.avatarPath,
                 nostrPubHex = normalizedHex,
                 isApproved = existingByHex.isApproved || isApproved,
-                lastSeenAt = System.currentTimeMillis()
+                hasCustomNickname = existingByHex.hasCustomNickname || (isCustomNickname && cleanIncoming != null)
             )
             peerDao.upsertPeer(updated)
             return updated
@@ -304,20 +315,22 @@ class NexoRepository(
 
         val peerId = "nostr_${normalizedHex.take(16)}"
         val npubShort = NostrCrypto.hexToNpub(normalizedHex).take(14) + "…"
-        val finalName = displayName?.takeIf { it.isNotBlank() } ?: npubShort
+        val cleanIncoming = displayName?.trim()?.take(28)?.takeIf { it.isNotBlank() }
+        val finalName = cleanIncoming ?: npubShort
         val created = PeerEntity(
             peerId = peerId,
             displayName = finalName,
             publicKeyBase64 = "",
             lastHost = "Serveur privé",
             lastPort = 443,
-            isOnline = true,
-            lastSeenAt = System.currentTimeMillis(),
+            isOnline = false,
+            lastSeenAt = 0L,
             protocol = PeerProtocol.NOSTR,
             nostrPubHex = normalizedHex,
             handle = normHandle,
             avatarPath = savedAvatarPath,
-            isApproved = isApproved
+            isApproved = isApproved,
+            hasCustomNickname = isCustomNickname && cleanIncoming != null
         )
         peerDao.upsertPeer(created)
         if (!isApproved && getOrCreateIdentity().notificationsEnabled) {
@@ -505,8 +518,39 @@ class NexoRepository(
         peerDao.setPeerAllowPhotos(peerId, allowPhotos)
     }
 
+    suspend fun updatePeerNickname(peerId: String, rawNickname: String): PeerEntity? {
+        val existing = peerDao.getPeerById(peerId) ?: return null
+        val cleaned = rawNickname.trim().take(28)
+        val finalName = if (cleaned.isNotBlank()) {
+            cleaned
+        } else {
+            existing.handle.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: existing.nostrPubHex?.let { NostrCrypto.hexToNpub(it).take(14) + "…" }
+                ?: "Ami"
+        }
+        val isCustom = cleaned.isNotBlank()
+        peerDao.updatePeerDisplayName(peerId, finalName, isCustom)
+        return existing.copy(displayName = finalName, hasCustomNickname = isCustom)
+    }
+
     suspend fun updatePeerActivity(peerId: String, type: String, detail: String, updatedAt: Long) {
         peerDao.updatePeerActivity(peerId, type, detail, updatedAt)
+    }
+
+    suspend fun updatePeerPresence(
+        peerId: String,
+        isOnline: Boolean,
+        type: String,
+        detail: String,
+        updatedAt: Long,
+        seenAt: Long
+    ) {
+        peerDao.updatePeerActivity(peerId, type, detail, updatedAt)
+        peerDao.updatePeerOnlineStatus(peerId, isOnline, seenAt)
+    }
+
+    suspend fun markStalePeersOffline(staleBeforeMillis: Long) {
+        peerDao.markStalePeersOffline(staleBeforeMillis)
     }
 
     suspend fun updatePeerLocation(
@@ -1132,11 +1176,18 @@ class NexoRepository(
                             return true
                         }
                         "presence" -> {
-                            updatePeerActivity(
+                            val actType = json.optString("activityType", "")
+                            val ts = json.optLong("ts", System.currentTimeMillis())
+                            val isPlayingMedia = com.example.data.local.ActivityType.isMediaActivity(actType)
+                            val reportedOnline = json.optBoolean("online", actType.isNotBlank())
+                            val fresh = (System.currentTimeMillis() - ts) < 120_000L
+                            updatePeerPresence(
                                 peerId = senderId,
-                                type = json.optString("activityType", ""),
+                                isOnline = (reportedOnline || isPlayingMedia) && fresh,
+                                type = actType,
                                 detail = json.optString("activityDetail", ""),
-                                updatedAt = json.optLong("ts", System.currentTimeMillis())
+                                updatedAt = ts,
+                                seenAt = ts
                             )
                             return true
                         }

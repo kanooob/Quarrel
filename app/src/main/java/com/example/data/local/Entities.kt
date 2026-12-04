@@ -36,18 +36,34 @@ object PeerProtocol {
     const val NOSTR = "NOSTR"
 }
 
+data class RichActivityParts(
+    val appName: String = "",
+    val details: String = "",
+    val state: String = "",
+    val startedAt: Long = 0L
+)
+
 object ActivityType {
     const val NONE = ""
     const val MUSIC = "MUSIC"
     const val VIDEO = "VIDEO"
     const val GAMING = "GAMING"
+    const val STREAMING = "STREAMING"
+    const val COMPETING = "COMPETING"
     const val CHILL = "CHILL"
     const val WORK = "WORK"
+
+    private const val KIZZY_PREFIX = "kz|"
+
+    fun isMediaActivity(type: String): Boolean =
+        type == MUSIC || type == VIDEO || type == GAMING || type == STREAMING
 
     fun emoji(type: String): String = when (type) {
         MUSIC -> "🎵"
         VIDEO -> "🎬"
         GAMING -> "🎮"
+        STREAMING -> "🟣"
+        COMPETING -> "🏆"
         CHILL -> "☕"
         WORK -> "💻"
         else -> ""
@@ -57,31 +73,99 @@ object ActivityType {
         MUSIC -> "Écoute"
         VIDEO -> "Regarde"
         GAMING -> "Joue à"
+        STREAMING -> "En live"
+        COMPETING -> "Participe à"
         CHILL -> "Chill"
         WORK -> "Travaille"
         else -> ""
     }
 
     fun label(type: String): String = when (type) {
-        MUSIC -> "Musique"
-        VIDEO -> "Vidéo"
-        GAMING -> "Jeux"
+        MUSIC -> "Écoute"
+        VIDEO -> "Regarde"
+        GAMING -> "Joue"
+        STREAMING -> "Stream"
+        COMPETING -> "Compétition"
         CHILL -> "Chill"
         WORK -> "Travail"
         else -> "Aucun"
     }
 
-    fun formatDisplay(type: String, detail: String): String {
+    fun encodeRichDetail(
+        appName: String = "",
+        details: String = "",
+        state: String = "",
+        startedAt: Long = 0L
+    ): String {
+        val cleanApp = sanitizeField(appName, 40)
+        val cleanDetails = sanitizeField(details, 64)
+        val cleanState = sanitizeField(state, 56)
+        if (cleanApp.isBlank() && cleanState.isBlank() && startedAt <= 0L) {
+            return cleanDetails.take(80)
+        }
+        return "$KIZZY_PREFIX$cleanApp|$cleanDetails|$cleanState|${startedAt.coerceAtLeast(0L)}"
+    }
+
+    fun parseRichDetail(rawDetail: String): RichActivityParts {
+        val trimmed = rawDetail.trim()
+        if (trimmed.isBlank()) return RichActivityParts()
+        if (trimmed.startsWith(KIZZY_PREFIX)) {
+            val parts = trimmed.removePrefix(KIZZY_PREFIX).split("|", limit = 4)
+            return RichActivityParts(
+                appName = parts.getOrNull(0).orEmpty().trim(),
+                details = parts.getOrNull(1).orEmpty().trim(),
+                state = parts.getOrNull(2).orEmpty().trim(),
+                startedAt = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+            )
+        }
+        return RichActivityParts(details = trimmed)
+    }
+
+    fun formatElapsed(startedAtMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
+        if (startedAtMillis <= 0L || startedAtMillis > nowMillis + 60_000L) return ""
+        val totalSec = ((nowMillis - startedAtMillis).coerceAtLeast(0L)) / 1000L
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(java.util.Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
+    fun formatDisplay(
+        type: String,
+        rawDetail: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): String {
         if (type.isBlank()) return ""
         val e = emoji(type)
         val v = verb(type)
-        val cleanDetail = detail.trim().take(80)
-        return if (cleanDetail.isNotBlank()) {
-            "$e $v • $cleanDetail"
+        val parsed = parseRichDetail(rawDetail)
+        val headline = buildString {
+            if (parsed.appName.isNotBlank()) {
+                append(v).append(" ").append(parsed.appName)
+                if (parsed.details.isNotBlank()) append(" : ").append(parsed.details)
+            } else if (parsed.details.isNotBlank()) {
+                append(v).append(" • ").append(parsed.details)
+            } else {
+                append(v)
+            }
+            if (parsed.state.isNotBlank()) {
+                append(" (").append(parsed.state).append(")")
+            }
+        }
+        val elapsed = formatElapsed(parsed.startedAt, nowMillis)
+        return if (elapsed.isNotBlank()) {
+            "$e $headline • $elapsed"
         } else {
-            "$e $v"
+            "$e $headline"
         }
     }
+
+    private fun sanitizeField(value: String, maxLen: Int): String =
+        value.replace("|", " ").replace("\n", " ").trim().take(maxLen)
 }
 
 @Entity(tableName = "peers")
@@ -114,7 +198,8 @@ data class PeerEntity(
     val locationLabel: String = "",
     val locationUpdatedAt: Long = 0L,
     val isGroup: Boolean = false,
-    val groupMembersJson: String = ""
+    val groupMembersJson: String = "",
+    val hasCustomNickname: Boolean = false
 )
 
 @Entity(tableName = "chat_messages")

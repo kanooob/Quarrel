@@ -41,8 +41,9 @@ data class LocalIdentity(
     val showStreaksAndScore: Boolean = true,
     val shareLocation: Boolean = false,
     val showMapFeature: Boolean = true,
-    val enableExternalFilters: Boolean = false,
+    val enableExternalFilters: Boolean = true,
     val publicDirectoryEnabled: Boolean = false,
+    val sharePreciseLocation: Boolean = false,
     val myLatitude: Double? = null,
     val myLongitude: Double? = null,
     val myLocationLabel: String = "",
@@ -60,6 +61,8 @@ data class LocalIdentity(
     val autoDeleteHours: Int = 0,
     val dbName: String = "nexo_p2p.db"
 ) {
+    val activityParts: com.example.data.local.RichActivityParts
+        get() = com.example.data.local.ActivityType.parseRichDetail(activityDetail)
     val normalizedHandle: String
         get() = if (!useHandle) "" else HandleCodec.normalizeHandle(handle)
     val displayHandle: String
@@ -113,6 +116,7 @@ private data class SavedAccountRecord(
     val showMapFeature: Boolean,
     val enableExternalFilters: Boolean,
     val publicDirectoryEnabled: Boolean,
+    val sharePreciseLocation: Boolean,
     val myLatitude: Double?,
     val myLongitude: Double?,
     val myLocationLabel: String,
@@ -152,6 +156,7 @@ private data class SavedAccountRecord(
         put("showMapFeature", showMapFeature)
         put("enableExternalFilters", enableExternalFilters)
         put("publicDirectoryEnabled", publicDirectoryEnabled)
+        put("sharePreciseLocation", sharePreciseLocation)
         if (myLatitude != null) put("myLatitude", myLatitude)
         if (myLongitude != null) put("myLongitude", myLongitude)
         put("myLocationLabel", myLocationLabel)
@@ -192,13 +197,15 @@ private data class SavedAccountRecord(
             val priv = obj.optString("privateKeyBase64", "")
             if (peerId.isBlank() || pub.isBlank() || priv.isBlank()) return null
             val accountId = obj.optString("accountId", peerId).ifBlank { peerId }
+            val useHandle = obj.optBoolean("useHandle", true)
+            val handle = obj.optString("handle", "")
             return SavedAccountRecord(
                 accountId = accountId,
                 dbName = obj.optString("dbName", "nexo_p2p.db").ifBlank { "nexo_p2p.db" },
                 peerId = peerId,
                 displayName = obj.optString("displayName", "Appareil"),
-                handle = obj.optString("handle", ""),
-                useHandle = obj.optBoolean("useHandle", true),
+                handle = handle,
+                useHandle = useHandle,
                 publicKeyBase64 = pub,
                 privateKeyBase64 = priv,
                 nostrPublicKeyHex = obj.optString("nostrPublicKeyHex", ""),
@@ -212,8 +219,9 @@ private data class SavedAccountRecord(
                 showStreaksAndScore = obj.optBoolean("showStreaksAndScore", true),
                 shareLocation = obj.optBoolean("shareLocation", false),
                 showMapFeature = obj.optBoolean("showMapFeature", true),
-                enableExternalFilters = obj.optBoolean("enableExternalFilters", false),
-                publicDirectoryEnabled = obj.optBoolean("publicDirectoryEnabled", false),
+                enableExternalFilters = obj.optBoolean("enableExternalFilters", true),
+                publicDirectoryEnabled = if (useHandle) obj.optBoolean("publicDirectoryEnabled", handle.isNotBlank()) else false,
+                sharePreciseLocation = obj.optBoolean("sharePreciseLocation", false),
                 myLatitude = if (obj.has("myLatitude") && !obj.isNull("myLatitude")) obj.optDouble("myLatitude") else null,
                 myLongitude = if (obj.has("myLongitude") && !obj.isNull("myLongitude")) obj.optDouble("myLongitude") else null,
                 myLocationLabel = obj.optString("myLocationLabel", ""),
@@ -257,6 +265,7 @@ class IdentityStore(private val context: Context) {
     private val keyShowMapFeature = booleanPreferencesKey("show_map_feature")
     private val keyEnableExternalFilters = booleanPreferencesKey("enable_external_filters")
     private val keyPublicDirectoryEnabled = booleanPreferencesKey("public_directory_enabled")
+    private val keySharePreciseLocation = booleanPreferencesKey("share_precise_location")
     private val keyMyLat = doublePreferencesKey("my_latitude")
     private val keyMyLon = doublePreferencesKey("my_longitude")
     private val keyMyLocLabel = stringPreferencesKey("my_location_label")
@@ -346,8 +355,9 @@ class IdentityStore(private val context: Context) {
             showStreaksAndScore = prefs[keyShowStreaksAndScore] ?: true,
             shareLocation = prefs[keyShareLocation] ?: false,
             showMapFeature = prefs[keyShowMapFeature] ?: true,
-            enableExternalFilters = prefs[keyEnableExternalFilters] ?: false,
-            publicDirectoryEnabled = if (useHandle) (prefs[keyPublicDirectoryEnabled] ?: false) else false,
+            enableExternalFilters = prefs[keyEnableExternalFilters] ?: true,
+            publicDirectoryEnabled = if (useHandle && resolvedHandle.isNotBlank()) (prefs[keyPublicDirectoryEnabled] ?: true) else false,
+            sharePreciseLocation = prefs[keySharePreciseLocation] ?: false,
             myLatitude = prefs[keyMyLat],
             myLongitude = prefs[keyMyLon],
             myLocationLabel = prefs[keyMyLocLabel] ?: "",
@@ -394,6 +404,7 @@ class IdentityStore(private val context: Context) {
             showMapFeature = id.showMapFeature,
             enableExternalFilters = id.enableExternalFilters,
             publicDirectoryEnabled = id.publicDirectoryEnabled,
+            sharePreciseLocation = id.sharePreciseLocation,
             myLatitude = id.myLatitude,
             myLongitude = id.myLongitude,
             myLocationLabel = id.myLocationLabel,
@@ -435,6 +446,7 @@ class IdentityStore(private val context: Context) {
         prefs[keyShowMapFeature] = rec.showMapFeature
         prefs[keyEnableExternalFilters] = rec.enableExternalFilters
         prefs[keyPublicDirectoryEnabled] = rec.publicDirectoryEnabled
+        prefs[keySharePreciseLocation] = rec.sharePreciseLocation
         if (rec.myLatitude != null && rec.myLongitude != null) {
             prefs[keyMyLat] = rec.myLatitude
             prefs[keyMyLon] = rec.myLongitude
@@ -575,6 +587,7 @@ class IdentityStore(private val context: Context) {
         context.identityDataStore.edit { prefs ->
             prefs[keyUseHandle] = true
             prefs[keyHandle] = norm
+            prefs[keyPublicDirectoryEnabled] = true
             syncActiveRecordIntoSavedList(prefs)
         }
         return norm
@@ -586,10 +599,13 @@ class IdentityStore(private val context: Context) {
             if (!enabled) {
                 prefs[keyHandle] = ""
                 prefs[keyPublicDirectoryEnabled] = false
-            } else if (prefs[keyHandle].isNullOrBlank()) {
-                val name = prefs[keyDisplayName] ?: defaultDeviceName()
-                val peerId = prefs[keyPeerId].orEmpty()
-                prefs[keyHandle] = HandleCodec.defaultHandleFromDisplayName(name, peerId)
+            } else {
+                if (prefs[keyHandle].isNullOrBlank()) {
+                    val name = prefs[keyDisplayName] ?: defaultDeviceName()
+                    val peerId = prefs[keyPeerId].orEmpty()
+                    prefs[keyHandle] = HandleCodec.defaultHandleFromDisplayName(name, peerId)
+                }
+                prefs[keyPublicDirectoryEnabled] = true
             }
             syncActiveRecordIntoSavedList(prefs)
         }
@@ -600,6 +616,9 @@ class IdentityStore(private val context: Context) {
             prefs[keyIsOnboarded] = onboarded
             if (onboarded) {
                 prefs.remove(keyPreviousAccountId)
+                if ((prefs[keyUseHandle] ?: true) && !prefs[keyHandle].isNullOrBlank()) {
+                    prefs[keyPublicDirectoryEnabled] = true
+                }
             }
             syncActiveRecordIntoSavedList(prefs)
         }
@@ -652,6 +671,13 @@ class IdentityStore(private val context: Context) {
     suspend fun setShareLocation(enabled: Boolean) {
         context.identityDataStore.edit { prefs ->
             prefs[keyShareLocation] = enabled
+            syncActiveRecordIntoSavedList(prefs)
+        }
+    }
+
+    suspend fun setSharePreciseLocation(enabled: Boolean) {
+        context.identityDataStore.edit { prefs ->
+            prefs[keySharePreciseLocation] = enabled
             syncActiveRecordIntoSavedList(prefs)
         }
     }
@@ -839,8 +865,9 @@ class IdentityStore(private val context: Context) {
                 showStreaksAndScore = true,
                 shareLocation = false,
                 showMapFeature = true,
-                enableExternalFilters = false,
-                publicDirectoryEnabled = false,
+                enableExternalFilters = true,
+                publicDirectoryEnabled = true,
+                sharePreciseLocation = false,
                 myLatitude = null,
                 myLongitude = null,
                 myLocationLabel = "",
@@ -961,8 +988,9 @@ class IdentityStore(private val context: Context) {
                     showStreaksAndScore = true,
                     shareLocation = false,
                     showMapFeature = true,
-                    enableExternalFilters = false,
-                    publicDirectoryEnabled = false,
+                    enableExternalFilters = true,
+                    publicDirectoryEnabled = true,
+                    sharePreciseLocation = false,
                     myLatitude = null,
                     myLongitude = null,
                     myLocationLabel = "",
@@ -1006,12 +1034,16 @@ class IdentityStore(private val context: Context) {
             prefs[keyNostrPriv] = parsed.privateKeyHex
             prefs[keyDisplayName] = finalName
             prefs[keyHandle] = finalHandle
+            if (current.useHandle && finalHandle.isNotBlank()) {
+                prefs[keyPublicDirectoryEnabled] = true
+            }
             syncActiveRecordIntoSavedList(prefs)
         }
         return Result.success(
             current.copy(
                 displayName = finalName,
                 handle = finalHandle,
+                publicDirectoryEnabled = current.useHandle && finalHandle.isNotBlank(),
                 nostrPublicKeyHex = parsed.publicKeyHex,
                 nostrPrivateKeyHex = parsed.privateKeyHex
             )

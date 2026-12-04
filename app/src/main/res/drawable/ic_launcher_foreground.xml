@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/nexo_icon_fg_1795465348814"
+        android:drawable="@drawable/ic_quarrel_logo"
         android:gravity="center" />
 </layer-list>

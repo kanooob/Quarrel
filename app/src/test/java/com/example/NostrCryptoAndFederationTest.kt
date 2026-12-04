@@ -116,7 +116,7 @@ class NostrCryptoAndFederationTest {
         assertFalse(identity.publicDirectoryEnabled)
         assertFalse(identity.shareLocation)
         assertFalse(identity.shareActivityStatus)
-        assertFalse(identity.enableExternalFilters)
+        assertTrue(identity.enableExternalFilters)
     }
 
     @Test
@@ -134,7 +134,7 @@ class NostrCryptoAndFederationTest {
     fun `key backup file format and extract roundtrip works`() {
         val kp = NostrCrypto.generateKeyPair()
         val fileName = KeyBackupCodec.buildBackupFileName("Camille & Co!")
-        assertEquals("nexo-cle-camille_co.txt", fileName)
+        assertEquals("quarrel-cle-camille_co.txt", fileName)
 
         val content = KeyBackupCodec.formatBackupContent(
             displayName = "Camille",
@@ -165,6 +165,8 @@ class NostrCryptoAndFederationTest {
         assertEquals("@elodie.42", HandleCodec.formatDisplayHandle("Élodie 42!"))
         assertEquals("alex.dupont", HandleCodec.defaultHandleFromDisplayName("Alex Dupont", "abc123"))
         assertTrue(HandleCodec.isHandleQuery("@camille"))
+        assertFalse(HandleCodec.isHandleQuery("quarrel://peer?id=123"))
+        assertFalse(HandleCodec.isHandleQuery("QUARREL1:abc"))
         assertFalse(HandleCodec.isHandleQuery("nexo://peer?id=123"))
         assertFalse(HandleCodec.isHandleQuery("npub1qqqq"))
     }
@@ -201,5 +203,23 @@ class NostrCryptoAndFederationTest {
             )
         )
         assertEquals("", com.example.data.local.ActivityType.formatDisplay("", "ignored"))
+
+        val encoded = com.example.data.local.ActivityType.encodeRichDetail(
+            appName = "Spotify",
+            details = "Instant Crush",
+            state = "Daft Punk",
+            startedAt = 1_000L
+        )
+        val parsed = com.example.data.local.ActivityType.parseRichDetail(encoded)
+        assertEquals("Spotify", parsed.appName)
+        assertEquals("Instant Crush", parsed.details)
+        assertEquals("Daft Punk", parsed.state)
+        assertEquals(1_000L, parsed.startedAt)
+        val formatted = com.example.data.local.ActivityType.formatDisplay(
+            type = com.example.data.local.ActivityType.MUSIC,
+            rawDetail = encoded,
+            nowMillis = 66_000L
+        )
+        assertEquals("🎵 Écoute Spotify : Instant Crush (Daft Punk) • 01:05", formatted)
     }
 }

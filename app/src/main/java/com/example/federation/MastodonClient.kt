@@ -86,7 +86,7 @@ class MastodonClient(
         val baseUrl = normalizeBaseUrl(rawUrl)
         runCatching {
             val form = FormBody.Builder()
-                .add("client_name", "Nexo Privé")
+                .add("client_name", "Quarrel Privé")
                 .add("redirect_uris", OAUTH_REDIRECT_URI)
                 .add("scopes", "read write")
                 .build()
@@ -193,7 +193,7 @@ class MastodonClient(
         rawUrl: String,
         token: String,
         imageBytes: ByteArray,
-        description: String = "Photo privée Nexo"
+        description: String = "Photo privée Quarrel"
     ): Result<Pair<String, String?>> = withContext(Dispatchers.IO) {
         val baseUrl = normalizeBaseUrl(rawUrl)
         runCatching {
@@ -201,10 +201,10 @@ class MastodonClient(
                 .setType(MultipartBody.FORM)
                 .addFormDataPart(
                     "file",
-                    "nexo_private_${System.currentTimeMillis()}.jpg",
+                    "quarrel_private_${System.currentTimeMillis()}.jpg",
                     imageBytes.toRequestBody("image/jpeg".toMediaType())
                 )
-                .addFormDataPart("description", description.ifBlank { "Photo privée Nexo" })
+                .addFormDataPart("description", description.ifBlank { "Photo privée Quarrel" })
                 .build()
             val req = Request.Builder()
                 .url("$baseUrl/api/v2/media")

@@ -16,7 +16,7 @@ object KeyBackupCodec {
             .replace(Regex("[^a-z0-9_-]+"), "_")
             .trim('_')
             .ifBlank { "compte" }
-        return "nexo-cle-$safeName.txt"
+        return "quarrel-cle-$safeName.txt"
     }
 
     fun formatBackupContent(
@@ -27,7 +27,7 @@ object KeyBackupCodec {
     ): String {
         val normHandle = HandleCodec.normalizeHandle(handle.ifBlank { displayName })
         return buildString {
-            appendLine("=== NEXO - SAUVEGARDE DE CLÉ PRIVÉE ===")
+            appendLine("=== QUARREL - SAUVEGARDE DE CLÉ PRIVÉE ===")
             appendLine("ATTENTION : Gardez ce fichier en sécurité. Ne le partagez à personne.")
             appendLine()
             appendLine("Pseudo : ${displayName.trim()}")

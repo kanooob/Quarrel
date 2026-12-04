@@ -109,19 +109,19 @@ class FederationManager(
     }
 
     /**
-     * Enforces unique @handle across local peers and connected Nostr relays.
+     * Enforces unique username across local peers and connected Nostr relays.
      */
     suspend fun checkHandleAvailability(rawHandle: String): Result<String> = withContext(Dispatchers.IO) {
         val norm = HandleCodec.normalizeHandle(rawHandle)
         if (norm.length < 2) {
             return@withContext Result.failure(
-                IllegalArgumentException("Choisis un @ d'au moins 2 caractères.")
+                IllegalArgumentException("Choisis un nom d'utilisateur d'au moins 2 caractères.")
             )
         }
         val me = repository.getOrCreateIdentity()
         if (repository.isHandleTakenLocally(norm, me.nostrPublicKeyHex)) {
             return@withContext Result.failure(
-                IllegalStateException("L'identifiant @$norm est déjà pris par un autre utilisateur.")
+                IllegalStateException("Le nom d'utilisateur \"$norm\" est déjà pris.")
             )
         }
 
@@ -129,12 +129,19 @@ class FederationManager(
         val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
         if (relays.isEmpty()) return@withContext Result.success(norm)
 
-        val candidates = coroutineScope {
+        var anyRelaySuccess = false
+        val candidates = mutableListOf<NostrDirectoryProfile>()
+        coroutineScope {
             relays.map { relay ->
                 async {
-                    nostrClient.findExactHandleProfiles(relay.url, norm).getOrDefault(emptyList())
+                    nostrClient.findExactHandleProfiles(relay.url, norm)
                 }
-            }.awaitAll().flatten()
+            }.awaitAll().forEach { res ->
+                res.onSuccess { list ->
+                    anyRelaySuccess = true
+                    candidates.addAll(list)
+                }
+            }
         }
 
         val otherClaimant = candidates
@@ -143,7 +150,12 @@ class FederationManager(
 
         if (otherClaimant != null && !otherClaimant.pubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)) {
             return@withContext Result.failure(
-                IllegalStateException("L'identifiant @$norm est déjà utilisé par ${otherClaimant.displayName}.")
+                IllegalStateException("Le nom d'utilisateur \"$norm\" est déjà utilisé par ${otherClaimant.displayName}.")
+            )
+        }
+        if (!anyRelaySuccess) {
+            return@withContext Result.failure(
+                IllegalStateException("Impossible de vérifier la disponibilité : serveurs injoignables.")
             )
         }
         Result.success(norm)
@@ -465,11 +477,18 @@ class FederationManager(
                                                 if (!isMine && existingPeer != null) {
                                                     val ts = json.optLong("ts", item.createdAtMillis)
                                                     if (ts >= existingPeer.activityUpdatedAt) {
-                                                        repository.updatePeerActivity(
+                                                        val actType = json.optString("activityType", "")
+                                                        val actDetail = json.optString("activityDetail", "")
+                                                        val isPlayingMedia = com.example.data.local.ActivityType.isMediaActivity(actType)
+                                                        val reportedOnline = json.optBoolean("online", actType.isNotBlank())
+                                                        val fresh = (System.currentTimeMillis() - ts) < 120_000L
+                                                        repository.updatePeerPresence(
                                                             peerId = existingPeer.peerId,
-                                                            type = json.optString("activityType", ""),
-                                                            detail = json.optString("activityDetail", ""),
-                                                            updatedAt = ts
+                                                            isOnline = (reportedOnline || isPlayingMedia) && fresh,
+                                                            type = actType,
+                                                            detail = actDetail,
+                                                            updatedAt = ts,
+                                                            seenAt = ts
                                                         )
                                                     }
                                                 }
@@ -552,6 +571,8 @@ class FederationManager(
                 }
             }.awaitAll()
         }
+
+        repository.markStalePeersOffline(System.currentTimeMillis() - 180_000L)
 
         _syncState.value = FederationSyncState(
             isSyncing = false,
@@ -787,13 +808,18 @@ class FederationManager(
         }
     }
 
-    suspend fun broadcastPresenceToApprovedPeers(activityType: String, activityDetail: String) =
+    suspend fun broadcastPresenceToApprovedPeers(
+        activityType: String,
+        activityDetail: String,
+        isOnline: Boolean = true
+    ) =
         withContext(Dispatchers.IO) {
             val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
             if (relays.isEmpty()) return@withContext
             val me = repository.getOrCreateIdentity()
             val payload = JSONObject().apply {
                 put("nx", "presence")
+                put("online", isOnline)
                 put("activityType", activityType)
                 put("activityDetail", activityDetail)
                 put("ts", System.currentTimeMillis())

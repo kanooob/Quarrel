@@ -117,7 +117,7 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
 private enum class ConnectMode(val title: String, val chipLabel: String) {
-    SEARCH_DIRECTORY("Ajouter un ami", "Ami @"),
+    SEARCH_DIRECTORY("Ajouter un ami", "Nom d'utilisateur"),
     CREATE_GROUP("Créer un groupe", "Groupe"),
     MY_CODE("Mon QR code & lien", "Mon QR"),
     SCAN_QR("Scanner un QR code", "Scanner"),
@@ -138,7 +138,7 @@ fun PeerConnectSheet(
     onAddNostrContact: (pubHex: String, displayName: String?, handle: String?) -> Unit,
     onCreateGroup: (name: String, members: List<PeerEntity>, avatarBitmap: Bitmap?) -> Unit,
     onUpdateDisplayName: (String) -> Unit,
-    onAddPeerFromInput: (String) -> Unit,
+    onAddPeerFromInput: (rawInput: String, customNickname: String?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -209,7 +209,7 @@ fun PeerConnectSheet(
                         onDismissRequest = { showOverflowMenu = false }
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Parcourir / chercher par @") },
+                            text = { Text("Parcourir / chercher par nom d'utilisateur") },
                             leadingIcon = { Icon(Icons.Filled.AlternateEmail, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
@@ -327,13 +327,13 @@ fun PeerConnectSheet(
                 )
                 ConnectMode.SCAN_QR -> QrScannerTabContent(
                     onQrDetected = { raw ->
-                        onAddPeerFromInput(raw)
+                        onAddPeerFromInput(raw, null)
                         onDismiss()
                     }
                 )
                 ConnectMode.PASTE_LINK -> PasteInviteTabContent(
-                    onSubmitCode = { raw ->
-                        onAddPeerFromInput(raw)
+                    onSubmitCode = { raw, nickname ->
+                        onAddPeerFromInput(raw, nickname)
                         onDismiss()
                     }
                 )
@@ -369,7 +369,7 @@ private fun SearchHandleTabContent(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (identity != null && identity.displayHandle.isNotBlank()) {
+        if (identity != null && identity.normalizedHandle.isNotBlank()) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -385,7 +385,7 @@ private fun SearchHandleTabContent(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (identity.publicDirectoryEnabled) {
-                                "Profil trouvable par @"
+                                "Profil trouvable par nom d'utilisateur"
                             } else {
                                 "Profil discret (ajout par QR code ou lien)"
                             },
@@ -394,7 +394,7 @@ private fun SearchHandleTabContent(
                         )
                         Text(
                             text = if (identity.publicDirectoryEnabled) {
-                                identity.displayHandle
+                                identity.normalizedHandle
                             } else {
                                 identity.nostrNpub.take(18) + "…"
                             },
@@ -409,11 +409,11 @@ private fun SearchHandleTabContent(
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             val toCopy = if (identity.publicDirectoryEnabled) {
-                                identity.displayHandle
+                                identity.normalizedHandle
                             } else {
                                 identity.nostrNpub
                             }
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Identifiant Nexo", toCopy))
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Nom d'utilisateur Quarrel", toCopy))
                             copiedOwnHandle = true
                         },
                         shape = RoundedCornerShape(50),
@@ -430,7 +430,7 @@ private fun SearchHandleTabContent(
         OutlinedTextField(
             value = queryInput,
             onValueChange = { queryInput = it },
-            placeholder = { Text("Chercher par @pseudo ou code ami") },
+            placeholder = { Text("Chercher par nom d'utilisateur ou code ami") },
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Filled.AlternateEmail,
@@ -460,7 +460,7 @@ private fun SearchHandleTabContent(
 
         if (queryInput.trim().isEmpty()) {
             Text(
-                text = "Par défaut, ton profil reste privé. Partage ton QR code ou ton lien d’invitation, ou cherche le @ d’un ami.",
+                text = "Partage ton QR code ou ton lien d’invitation, ou cherche le nom d'utilisateur d’un ami.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 8.dp)
@@ -540,7 +540,7 @@ private fun SearchHandleTabContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "@${profile.handle}",
+                                    text = profile.handle.removePrefix("@"),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = OlivePrimaryLight,
                                     maxLines = 1,
@@ -634,7 +634,7 @@ private fun MyQrTabContent(
             ) {
                 Image(
                     bitmap = qrBitmap.asImageBitmap(),
-                    contentDescription = "Mon QR code Nexo",
+                    contentDescription = "Mon QR code Quarrel",
                     modifier = Modifier
                         .size(216.dp)
                         .padding(14.dp)
@@ -667,7 +667,7 @@ private fun MyQrTabContent(
                 onClick = {
                     val toCopy = inviteUri ?: compactCode ?: return@OutlinedButton
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("Lien Nexo", toCopy))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Lien Quarrel", toCopy))
                     copiedFeedback = true
                 },
                 modifier = Modifier
@@ -687,9 +687,9 @@ private fun MyQrTabContent(
                     val text = inviteUri ?: compactCode ?: return@Button
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, "Ajoute-moi sur Nexo (${identity?.displayHandle ?: ""}) : $text")
+                        putExtra(Intent.EXTRA_TEXT, "Ajoute-moi sur Quarrel (${identity?.displayHandle ?: ""}) : $text")
                     }
-                    context.startActivity(Intent.createChooser(intent, "Partager mon lien Nexo"))
+                    context.startActivity(Intent.createChooser(intent, "Partager mon lien Quarrel"))
                 },
                 modifier = Modifier
                     .weight(1f)
@@ -855,9 +855,10 @@ private fun QrScannerTabContent(
 
 @Composable
 private fun PasteInviteTabContent(
-    onSubmitCode: (String) -> Unit
+    onSubmitCode: (rawInput: String, customNickname: String?) -> Unit
 ) {
     var inputCode by remember { mutableStateOf("") }
+    var friendPseudo by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -871,7 +872,7 @@ private fun PasteInviteTabContent(
         OutlinedTextField(
             value = inputCode,
             onValueChange = { inputCode = it },
-            placeholder = { Text("Lien nexo://… ou code ami") },
+            placeholder = { Text("Lien quarrel://… ou code ami") },
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("paste_invite_input"),
@@ -879,8 +880,21 @@ private fun PasteInviteTabContent(
             maxLines = 5,
             shape = RoundedCornerShape(16.dp)
         )
+        OutlinedTextField(
+            value = friendPseudo,
+            onValueChange = { if (it.length <= 28) friendPseudo = it },
+            label = { Text("Pseudo de l’ami (optionnel)") },
+            placeholder = { Text("Ex : Camille, Léo…") },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("paste_invite_pseudo_input"),
+            shape = RoundedCornerShape(16.dp)
+        )
         Button(
-            onClick = { onSubmitCode(inputCode) },
+            onClick = {
+                onSubmitCode(inputCode, friendPseudo.trim().takeIf { it.isNotBlank() })
+            },
             enabled = inputCode.isNotBlank(),
             modifier = Modifier
                 .fillMaxWidth()
@@ -939,7 +953,7 @@ private fun CreateGroupTabContent(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Ajoute d'abord au moins 2 amis depuis l'onglet « Ami @ » ou via QR code pour pouvoir créer un groupe privé.",
+                    text = "Ajoute d'abord au moins 2 amis depuis l'onglet « Nom d'utilisateur » ou via QR code pour pouvoir créer un groupe privé.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(16.dp)
@@ -1045,7 +1059,7 @@ private fun CreateGroupTabContent(
             Button(
                 onClick = {
                     val chosen = availablePeers.filter { it.peerId in selectedIds }
-                    onCreate(groupName.ifBlank { "Groupe Nexo" }, chosen, groupAvatar)
+                    onCreate(groupName.ifBlank { "Groupe Quarrel" }, chosen, groupAvatar)
                 },
                 enabled = selectedIds.size >= 2,
                 modifier = Modifier

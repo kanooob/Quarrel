@@ -59,6 +59,9 @@ interface PeerDao {
     @Query("UPDATE peers SET avatarPath = :avatarPath WHERE peerId = :peerId")
     suspend fun updatePeerAvatar(peerId: String, avatarPath: String?)
 
+    @Query("UPDATE peers SET displayName = :displayName, hasCustomNickname = :hasCustomNickname WHERE peerId = :peerId")
+    suspend fun updatePeerDisplayName(peerId: String, displayName: String, hasCustomNickname: Boolean)
+
     @Query(
         "UPDATE peers SET streakCount = :streakCount, lastMySnapDay = :lastMyDay, lastPeerSnapDay = :lastPeerDay, streakUpdatedDay = :updatedDay WHERE peerId = :peerId"
     )
@@ -101,6 +104,12 @@ interface PeerDao {
         isOnline: Boolean,
         seenAt: Long
     )
+
+    @Query("UPDATE peers SET isOnline = :isOnline, lastSeenAt = :seenAt WHERE peerId = :peerId")
+    suspend fun updatePeerOnlineStatus(peerId: String, isOnline: Boolean, seenAt: Long)
+
+    @Query("UPDATE peers SET isOnline = 0 WHERE isGroup = 0 AND isOnline = 1 AND lastSeenAt < :staleBeforeMillis")
+    suspend fun markStalePeersOffline(staleBeforeMillis: Long)
 
     @Query("UPDATE peers SET isOnline = 0 WHERE protocol = 'P2P'")
     suspend fun markAllOffline()

@@ -83,8 +83,8 @@ import com.example.ui.screens.PeerConnectSheet
 import com.example.ui.screens.PeerProfileScreen
 import com.example.ui.screens.ServersScreen
 import com.example.ui.theme.CyberEmerald
-import com.example.ui.theme.NexoTheme
-import com.example.ui.theme.SnapYellow
+import com.example.ui.theme.QuarrelOlive
+import com.example.ui.theme.QuarrelTheme
 import kotlinx.coroutines.launch
 
 object NexoRoutes {
@@ -119,7 +119,7 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         handleIncomingIntent(intent)
         setContent {
-            NexoTheme {
+            QuarrelTheme {
                 NexoAppRoot(
                     viewModel = viewModel,
                     pendingOpenPeerId = pendingOpenPeerId.value,
@@ -147,9 +147,10 @@ class MainActivity : FragmentActivity() {
         }
 
         val dataUri = intent?.data ?: return
-        if (dataUri.scheme == "nexo" && dataUri.host == "peer") {
+        val isQuarrelScheme = dataUri.scheme == "quarrel" || dataUri.scheme == "nexo"
+        if (isQuarrelScheme && dataUri.host == "peer") {
             viewModel.addPeerFromRawInput(dataUri.toString())
-        } else if (dataUri.scheme == "nexo" && dataUri.host == "oauth") {
+        } else if (isQuarrelScheme && dataUri.host == "oauth") {
             val code = dataUri.getQueryParameter("code")
             if (!code.isNullOrBlank()) {
                 viewModel.handleOAuthCallbackCode(code)
@@ -187,7 +188,7 @@ fun NexoAppRoot(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    viewModel.startP2p()
+                    viewModel.onAppForeground()
                     val me = latestIdentity
                     if (lastBackgroundAtMs > 0L &&
                         System.currentTimeMillis() - lastBackgroundAtMs > 15_000L &&
@@ -200,7 +201,7 @@ fun NexoAppRoot(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     lastBackgroundAtMs = System.currentTimeMillis()
-                    viewModel.stopP2p()
+                    viewModel.onAppBackground()
                 }
                 else -> Unit
             }
@@ -308,6 +309,7 @@ fun NexoAppRoot(
     val allMessages by viewModel.allMessages.collectAsStateWithLifecycle()
     val p2pStatus by viewModel.p2pStatus.collectAsStateWithLifecycle()
     val federationSyncState by viewModel.federationSyncState.collectAsStateWithLifecycle()
+    val isSelfOnline by viewModel.isSelfOnline.collectAsStateWithLifecycle()
     val pendingOutboxCount by viewModel.pendingOutboxCount.collectAsStateWithLifecycle()
     val handleSearchState by viewModel.handleSearchState.collectAsStateWithLifecycle()
     val pendingChatReply by viewModel.pendingChatReply.collectAsStateWithLifecycle()
@@ -438,9 +440,9 @@ fun NexoAppRoot(
                                 },
                                 label = { Text(tab.label) },
                                 colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = SnapYellow,
-                                    selectedTextColor = SnapYellow,
-                                    indicatorColor = SnapYellow.copy(alpha = 0.14f)
+                                    selectedIconColor = QuarrelOlive,
+                                    selectedTextColor = QuarrelOlive,
+                                    indicatorColor = QuarrelOlive.copy(alpha = 0.16f)
                                 ),
                                 modifier = Modifier.testTag(tab.testTag)
                             )
@@ -491,10 +493,12 @@ fun NexoAppRoot(
                                 when (tabs.getOrNull(page)?.route) {
                                     NexoRoutes.CHAT -> ChatListScreen(
                                         identity = currentIdentity,
+                                        isSelfOnline = isSelfOnline,
                                         peers = peers,
                                         pendingServerPeers = pendingServerPeers,
                                         allMessages = allMessages,
                                         p2pStatus = p2pStatus,
+                                        isFederationSyncing = federationSyncState.isSyncing,
                                         federationMessage = if (servers.any { it.enabled }) federationSyncState.summaryMessage else null,
                                         pendingOutboxCount = pendingOutboxCount,
                                         onSyncNow = { viewModel.syncNow() },
@@ -516,6 +520,7 @@ fun NexoAppRoot(
 
                                     NexoRoutes.FEED -> FeedScreen(
                                         identity = currentIdentity,
+                                        isSelfOnline = isSelfOnline,
                                         peers = peers,
                                         pendingServerPeers = pendingServerPeers,
                                         servers = servers,
@@ -588,6 +593,9 @@ fun NexoAppRoot(
                                         onToggleShareLocation = { enabled ->
                                             viewModel.setShareLocation(enabled)
                                         },
+                                        onToggleSharePreciseLocation = { enabled ->
+                                            viewModel.setSharePreciseLocation(enabled)
+                                        },
                                         onOpenPeerProfile = { peer ->
                                             navController.navigate(NexoRoutes.peerProfile(peer.peerId))
                                         },
@@ -603,13 +611,20 @@ fun NexoAppRoot(
                         composable(NexoRoutes.PROFILE) {
                             MyProfileScreen(
                                 identity = currentIdentity,
+                                isSelfOnline = isSelfOnline,
                                 onBack = { navController.popBackStack() },
                                 onOpenSettings = { navController.navigate(NexoRoutes.SETTINGS) },
                                 onUpdateDisplayName = { viewModel.updateDisplayName(it) },
-                                onUpdateHandle = { viewModel.updateHandle(it) },
+                                onCheckHandleAvailability = { raw, cb ->
+                                    viewModel.checkHandleAvailability(raw, cb)
+                                },
+                                onUpdateHandle = { raw, cb -> viewModel.updateHandle(raw, cb) },
                                 onToggleUseHandle = { viewModel.setUseHandle(it) },
                                 onSaveProfilePhoto = { viewModel.saveMyProfilePhoto(it) },
                                 onSetActivityStatus = { type, detail -> viewModel.setActivityStatus(type, detail) },
+                                onSetRichActivityStatus = { type, appName, details, state, withTimer ->
+                                    viewModel.setRichActivityStatus(type, appName, details, state, withTimer)
+                                },
                                 onToggleAutoDetectAudio = { viewModel.setAutoDetectAudioActivity(it) },
                                 onConnectDiscordByUserId = { viewModel.connectDiscordByUserId(it) },
                                 onRefreshDiscordAndAudio = { viewModel.refreshDiscordAndAudioActivity(showNotice = true) },
@@ -623,6 +638,7 @@ fun NexoAppRoot(
                         composable(NexoRoutes.SETTINGS) {
                             ServersScreen(
                                 identity = currentIdentity,
+                                isSelfOnline = isSelfOnline,
                                 savedAccounts = savedAccounts,
                                 servers = servers,
                                 approvedPeers = peers,
@@ -642,6 +658,7 @@ fun NexoAppRoot(
                                 onToggleShareActivityStatus = { viewModel.setShareActivityStatus(it) },
                                 onToggleShowStreaksAndScore = { viewModel.setShowStreaksAndScore(it) },
                                 onToggleShareLocation = { viewModel.setShareLocation(it) },
+                                onToggleSharePreciseLocation = { viewModel.setSharePreciseLocation(it) },
                                 onToggleShowMapFeature = { viewModel.setShowMapFeature(it) },
                                 onToggleEnableExternalFilters = { viewModel.setEnableExternalFilters(it) },
                                 onTogglePublicDirectory = { viewModel.setPublicDirectoryEnabled(it) },
@@ -751,6 +768,9 @@ fun NexoAppRoot(
                                     onToggleAllowPhotos = { allowPhotos ->
                                         viewModel.setPeerAllowPhotos(peerId, allowPhotos)
                                     },
+                                    onUpdatePeerNickname = { targetPeerId, nickname ->
+                                        viewModel.updatePeerNickname(targetPeerId, nickname)
+                                    },
                                     onUpdateGroup = { groupId, newName, members, newAvatar ->
                                         viewModel.updateGroup(groupId, newName, members, newAvatar)
                                     },
@@ -802,7 +822,7 @@ fun NexoAppRoot(
                 }
             },
             onUpdateDisplayName = { viewModel.updateDisplayName(it) },
-            onAddPeerFromInput = { raw -> viewModel.addPeerFromRawInput(raw) },
+            onAddPeerFromInput = { raw, nickname -> viewModel.addPeerFromRawInput(raw, nickname) },
             onDismiss = { showQrConnectSheet = false }
         )
     }

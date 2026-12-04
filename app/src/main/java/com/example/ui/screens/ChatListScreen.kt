@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
@@ -35,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,7 +44,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,9 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -69,20 +70,23 @@ import com.example.data.local.DeliveryStatus
 import com.example.data.local.PeerEntity
 import com.example.p2p.P2pStatus
 import com.example.p2p.PeerInvitePayload
-import com.example.ui.components.P2pStatusStrip
 import com.example.ui.components.PeerAvatar
 import com.example.ui.components.ScorePill
 import com.example.ui.components.StreakBadge
 import com.example.ui.components.formatRelativeTime
 import com.example.ui.theme.CyberEmerald
+import com.example.ui.theme.QuarrelOlive
 import com.example.ui.theme.SnapBlue
 import com.example.ui.theme.SnapPink
 import com.example.ui.theme.SnapYellow
 import com.example.ui.theme.SnapYellowInk
+import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatListScreen(
     identity: LocalIdentity?,
+    isSelfOnline: Boolean,
     peers: List<PeerEntity>,
     pendingServerPeers: List<PeerEntity>,
     allMessages: List<ChatMessageEntity>,
@@ -100,9 +104,20 @@ fun ChatListScreen(
     onDismissPendingRequest: (String) -> Unit,
     onApproveServerPeer: (String) -> Unit,
     onRejectServerPeer: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isFederationSyncing: Boolean = false
 ) {
     var searchQuery by remember { mutableStateOf("") }
+    var manualRefreshPending by remember { mutableStateOf(false) }
+    val isSyncing = p2pStatus.isSyncing || isFederationSyncing
+    val isRefreshing = manualRefreshPending || isSyncing
+
+    LaunchedEffect(manualRefreshPending, isSyncing) {
+        if (manualRefreshPending && !isSyncing) {
+            delay(500L)
+            manualRefreshPending = false
+        }
+    }
 
     val latestByPeer = remember(allMessages) {
         allMessages.groupBy { it.peerId }.mapValues { (_, list) -> list.maxByOrNull { it.timestamp } }
@@ -125,55 +140,66 @@ fun ChatListScreen(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
     ) {
-        LazyColumn(
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                manualRefreshPending = true
+                onSyncNow()
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 640.dp)
-                .statusBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .statusBarsPadding()
         ) {
-            item(key = "chat_header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item(key = "chat_header") {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (identity != null) {
-                            PeerAvatar(
-                                name = identity.displayName,
-                                peerId = identity.peerId,
-                                size = 40.dp,
-                                isOnline = true,
-                                presenceStatus = if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
-                                avatarPath = identity.avatarPath,
-                                onClick = onOpenProfile
-                            )
-                        }
-                        Column {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = "Chat",
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onBackground
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (identity != null) {
+                                PeerAvatar(
+                                    name = identity.displayName,
+                                    peerId = identity.peerId,
+                                    size = 40.dp,
+                                    isOnline = isSelfOnline,
+                                    presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                    avatarPath = identity.avatarPath,
+                                    onClick = onOpenProfile
                                 )
-                                if (showStreaksAndScore && identity != null) {
-                                    ScorePill(
-                                        score = identity.snapScore,
-                                        onClick = onOpenProfile,
-                                        modifier = Modifier.testTag("chat_header_score_pill")
-                                    )
-                                }
                             }
+                            Column(modifier = Modifier.weight(1f, fill = false)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = identity?.displayName?.takeIf { it.isNotBlank() } ?: "Quarrel",
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (showStreaksAndScore && identity != null) {
+                                        ScorePill(
+                                            score = identity.snapScore,
+                                            onClick = onOpenProfile,
+                                            modifier = Modifier.testTag("chat_header_score_pill")
+                                        )
+                                    }
+                                }
                             if (showActivityStatus && identity != null && identity.activityType.isNotBlank()) {
                                 Text(
                                     text = ActivityType.formatDisplay(identity.activityType, identity.activityDetail),
@@ -270,16 +296,6 @@ fun ChatListScreen(
                 }
             }
 
-            item(key = "chat_p2p_strip") {
-                P2pStatusStrip(
-                    status = p2pStatus,
-                    pendingOutboxCount = pendingOutboxCount,
-                    federationMessage = federationMessage,
-                    onSyncClick = onSyncNow,
-                    onOpenQrClick = onOpenQrConnect
-                )
-            }
-
             items(
                 items = pendingServerPeers,
                 key = { "chat_srv_req_${it.peerId}" }
@@ -315,15 +331,20 @@ fun ChatListScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.img_empty_mesh_1795465349922),
-                                contentDescription = "Illustration discussions privées",
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(160.dp)
-                                    .clip(RoundedCornerShape(18.dp)),
-                                contentScale = ContentScale.Crop
-                            )
+                                    .size(56.dp)
+                                    .clip(CircleShape)
+                                    .background(SnapYellow.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Chat,
+                                    contentDescription = null,
+                                    tint = SnapYellow,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
                             Text(
                                 text = stringResource(R.string.chat_empty_title),
                                 style = MaterialTheme.typography.titleLarge,
@@ -382,6 +403,7 @@ fun ChatListScreen(
                 }
             }
         }
+        }
     }
 }
 
@@ -421,7 +443,6 @@ private fun ChatPeerRowCard(
                 isOnline = if (peer.isGroup) null else peer.isOnline,
                 avatarPath = peer.avatarPath,
                 isGroup = peer.isGroup,
-                hasStoryRing = isUnreadPhoto || (!peer.isGroup && peer.activityType.isNotBlank()),
                 onClick = onAvatarClick
             )
 

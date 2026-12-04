@@ -156,6 +156,8 @@ fun CameraScreen(
     var includeTimeSticker by remember { mutableStateOf(true) }
     var includeWeatherSticker by remember { mutableStateOf(false) }
     var liveWeatherText by remember { mutableStateOf<String?>(null) }
+    var isWeatherLoading by remember { mutableStateOf(false) }
+    var weatherRetryTick by remember { mutableIntStateOf(0) }
     var selectedLensItem by remember { mutableStateOf<ExternalLensPackItem?>(null) }
     var loadedLensBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
@@ -170,11 +172,37 @@ fun CameraScreen(
         }
     }
 
-    LaunchedEffect(enableExternalFilters, capturedBitmap != null, myLatitude, myLongitude) {
-        if (enableExternalFilters && capturedBitmap != null && liveWeatherText == null) {
-            liveWeatherText = FilterService.fetchLiveWeatherSticker(myLatitude, myLongitude)
-        }
-        if (!enableExternalFilters) {
+    LaunchedEffect(enableExternalFilters, capturedBitmap != null, myLatitude, myLongitude, weatherRetryTick) {
+        if (enableExternalFilters) {
+            if (liveWeatherText == null) {
+                isWeatherLoading = true
+                var targetLat = myLatitude
+                var targetLon = myLongitude
+                if (targetLat == null || targetLon == null) {
+                    val hasPerm = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasPerm) {
+                        val lm = context.getSystemService(android.content.Context.LOCATION_SERVICE) as? android.location.LocationManager
+                        val loc = listOf(
+                            android.location.LocationManager.NETWORK_PROVIDER,
+                            android.location.LocationManager.GPS_PROVIDER,
+                            android.location.LocationManager.PASSIVE_PROVIDER
+                        ).firstNotNullOfOrNull { p -> runCatching { lm?.getLastKnownLocation(p) }.getOrNull() }
+                        if (loc != null) {
+                            targetLat = loc.latitude
+                            targetLon = loc.longitude
+                        }
+                    }
+                }
+                liveWeatherText = FilterService.fetchLiveWeatherSticker(targetLat, targetLon)
+                isWeatherLoading = false
+            }
+        } else {
             includeWeatherSticker = false
             selectedLensItem = null
             loadedLensBitmap = null
@@ -223,8 +251,16 @@ fun CameraScreen(
             onToggleTimeSticker = { includeTimeSticker = !includeTimeSticker },
             enableExternalFilters = enableExternalFilters,
             weatherText = liveWeatherText,
+            isWeatherLoading = isWeatherLoading,
             includeWeatherSticker = includeWeatherSticker,
-            onToggleWeatherSticker = { includeWeatherSticker = !includeWeatherSticker },
+            onToggleWeatherSticker = {
+                if (liveWeatherText != null) {
+                    includeWeatherSticker = !includeWeatherSticker
+                } else if (!isWeatherLoading) {
+                    includeWeatherSticker = true
+                    weatherRetryTick++
+                }
+            },
             selectedLensItem = selectedLensItem,
             loadedLensBitmap = effectiveSticker,
             onSelectLensItem = { item ->
@@ -726,6 +762,7 @@ private fun PhotoEditorView(
     onToggleTimeSticker: () -> Unit,
     enableExternalFilters: Boolean,
     weatherText: String?,
+    isWeatherLoading: Boolean,
     includeWeatherSticker: Boolean,
     onToggleWeatherSticker: () -> Unit,
     selectedLensItem: ExternalLensPackItem?,
@@ -836,10 +873,16 @@ private fun PhotoEditorView(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (enableExternalFilters && !weatherText.isNullOrBlank()) {
+                if (enableExternalFilters) {
+                    val activeWeather = includeWeatherSticker && !weatherText.isNullOrBlank()
+                    val weatherChipLabel = when {
+                        weatherText != null -> weatherText
+                        isWeatherLoading -> "Météo…"
+                        else -> "Météo ↻"
+                    }
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = if (includeWeatherSticker) SnapYellow else Color.Black.copy(alpha = 0.55f),
+                        color = if (activeWeather) SnapYellow else Color.Black.copy(alpha = 0.55f),
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .clickable(onClick = onToggleWeatherSticker)
@@ -851,15 +894,15 @@ private fun PhotoEditorView(
                             Icon(
                                 imageVector = Icons.Filled.WbSunny,
                                 contentDescription = "Météo",
-                                tint = if (includeWeatherSticker) SnapYellowInk else Color.White,
+                                tint = if (activeWeather) SnapYellowInk else Color.White,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = weatherText,
+                                text = weatherChipLabel,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (includeWeatherSticker) SnapYellowInk else Color.White
+                                color = if (activeWeather) SnapYellowInk else Color.White
                             )
                         }
                     }

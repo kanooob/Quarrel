@@ -97,7 +97,7 @@ object OsmMapTileStore {
                 val bytes = runCatching {
                     val req = Request.Builder()
                         .url(url)
-                        .header("User-Agent", "NexoAndroidApp/1.0 (https://openstreetmap.org)")
+                        .header("User-Agent", "QuarrelAndroidApp/2.0.0 (https://openstreetmap.org)")
                         .get()
                         .build()
                     http.newCall(req).execute().use { resp ->

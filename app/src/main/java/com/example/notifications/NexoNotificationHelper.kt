@@ -81,7 +81,8 @@ object NexoNotificationHelper {
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(0xFF8C935D.toInt())
             .setContentTitle(senderName)
             .setContentText(bodyText)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -122,7 +123,8 @@ object NexoNotificationHelper {
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
-            .setSmallIcon(android.R.drawable.ic_menu_gallery)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(0xFF8C935D.toInt())
             .setContentTitle(authorName)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
@@ -155,7 +157,8 @@ object NexoNotificationHelper {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_REQUESTS)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(0xFF8C935D.toInt())
             .setContentTitle("Demande d’accès privé")
             .setContentText("$senderName souhaite échanger avec vous. Appuyez pour valider.")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

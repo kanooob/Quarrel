@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -75,6 +76,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.crypto.HandleCodec
 import com.example.crypto.KeyBackupCodec
@@ -121,6 +123,7 @@ fun OnboardingScreen(
     var isCheckingHandle by remember { mutableStateOf(false) }
     var hasDownloadedFile by remember(identity.nostrPrivateKeyHex) { mutableStateOf(false) }
     var hasCopiedKey by remember(identity.nostrPrivateKeyHex) { mutableStateOf(false) }
+    var acceptedTerms by remember(identity.nostrPrivateKeyHex) { mutableStateOf(false) }
     var showPrivateKeyPlain by remember { mutableStateOf(true) }
 
     var verifyInput by remember { mutableStateOf("") }
@@ -131,6 +134,7 @@ fun OnboardingScreen(
     var reconnectHandleInput by remember { mutableStateOf("") }
     var reconnectUseHandle by remember(identity.peerId) { mutableStateOf(true) }
     var reconnectError by remember { mutableStateOf<String?>(null) }
+    var reconnectFromPasswordManager by remember { mutableStateOf(false) }
 
     val downloadKeyLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain")
@@ -185,6 +189,7 @@ fun OnboardingScreen(
                 val extracted = KeyBackupCodec.extractPrivateKey(text)
                 if (extracted != null) {
                     reconnectKeyInput = extracted
+                    reconnectFromPasswordManager = false
                     KeyBackupCodec.extractDisplayName(text)?.let { name ->
                         if (reconnectPseudoInput.isBlank()) reconnectPseudoInput = name
                     }
@@ -235,36 +240,31 @@ fun OnboardingScreen(
         ) {
             when (step) {
                 OnboardingStep.WELCOME -> {
-                    Spacer(modifier = Modifier.weight(0.5f))
-
-                    Surface(
-                        shape = RoundedCornerShape(30.dp),
-                        color = SnapYellow,
-                        modifier = Modifier.size(104.dp)
-                    ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.nexo_icon_fg_1795465348814),
-                            contentDescription = "Logo Nexo",
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(10.dp)
-                                .clip(RoundedCornerShape(22.dp)),
-                            contentScale = ContentScale.Crop
-                        )
-                    }
+                    Spacer(modifier = Modifier.weight(0.6f))
 
                     Text(
-                        text = "Nexo",
+                        text = "Quarrel",
                         style = MaterialTheme.typography.displayMedium,
                         fontWeight = FontWeight.ExtraBold,
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Messages privés et photos chiffrés — uniquement avec tes vrais amis.",
+                        text = "Messages privés et photos chiffrés — simple, rapide et pensé pour votre vie privée.",
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
 
                     Spacer(modifier = Modifier.weight(1f))
 
@@ -371,7 +371,7 @@ fun OnboardingScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = if (useHandle) "Choisis ton pseudo & ton @ unique" else "Choisis ton pseudo",
+                                text = if (useHandle) "Choisis ton pseudo & ton nom d'utilisateur" else "Choisis ton pseudo",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -405,13 +405,13 @@ fun OnboardingScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                     Text(
-                                        text = "Pseudo public (@)",
+                                        text = "Nom d'utilisateur",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "Permet à tes amis de te trouver par @",
+                                        text = "Permet à tes amis de te trouver par nom d'utilisateur",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -440,15 +440,7 @@ fun OnboardingScreen(
                                             handleInput = next.removePrefix("@")
                                         }
                                     },
-                                    leadingIcon = {
-                                        Text(
-                                            text = "@",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = OlivePrimaryLight
-                                        )
-                                    },
-                                    placeholder = { Text("camille.b (identifiant unique)") },
+                                    placeholder = { Text("camille.b (nom d'utilisateur unique)") },
                                     singleLine = true,
                                     isError = handleError != null,
                                     modifier = Modifier
@@ -466,12 +458,12 @@ fun OnboardingScreen(
                                         color = WarmCoral
                                     )
                                 } else {
-                                    val previewHandle = HandleCodec.formatDisplayHandle(
+                                    val previewHandle = HandleCodec.normalizeHandle(
                                         handleInput.ifBlank { pseudoInput }
                                     )
                                     if (previewHandle.isNotBlank()) {
                                         Text(
-                                            text = "Une seule personne peut posséder $previewHandle",
+                                            text = "Une seule personne peut posséder « $previewHandle »",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = OlivePrimaryLight
                                         )
@@ -561,7 +553,7 @@ fun OnboardingScreen(
                                     IconButton(
                                         onClick = {
                                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            clipboard.setPrimaryClip(ClipData.newPlainText("Code secret Nexo", identity.nostrNsec))
+                                            clipboard.setPrimaryClip(ClipData.newPlainText("Code secret Quarrel", identity.nostrNsec))
                                             hasCopiedKey = true
                                             onShowMessage("Code copié !")
                                         },
@@ -606,11 +598,15 @@ fun OnboardingScreen(
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { acceptedTerms = !acceptedTerms }
+                                    .padding(vertical = 4.dp)
                             ) {
                                 Checkbox(
-                                    checked = hasCopiedKey || hasDownloadedFile,
-                                    onCheckedChange = { checked -> hasCopiedKey = checked },
+                                    checked = acceptedTerms,
+                                    onCheckedChange = { checked -> acceptedTerms = checked },
                                     colors = CheckboxDefaults.colors(
                                         checkedColor = SnapYellow,
                                         checkmarkColor = SnapYellowInk
@@ -618,7 +614,7 @@ fun OnboardingScreen(
                                     modifier = Modifier.testTag("onboarding_disclaimer_checkbox")
                                 )
                                 Text(
-                                    text = "J’ai sauvegardé ma clé et j’accepte que Nexo n’est pas responsable en cas de perte de mes données ou de ma clé privée.",
+                                    text = "J’ai sauvegardé ma clé et j’accepte les conditions : Quarrel n’est pas responsable en cas de perte de mes données ou de ma clé privée.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
@@ -646,12 +642,12 @@ fun OnboardingScreen(
                                         verifyError = null
                                         step = OnboardingStep.VERIFY_KEY
                                     }.onFailure { err ->
-                                        handleError = err.message ?: "Cet @ est déjà pris par une autre personne."
+                                        handleError = err.message ?: "Ce nom d'utilisateur est déjà pris par une autre personne."
                                     }
                                 }
                             }
                         },
-                        enabled = pseudoInput.isNotBlank() && (hasDownloadedFile || hasCopiedKey) && !isCheckingHandle,
+                        enabled = pseudoInput.isNotBlank() && acceptedTerms && !isCheckingHandle,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
@@ -777,7 +773,7 @@ fun OnboardingScreen(
                                     null
                                 }
                                 val credentialUsername = if (useHandle && !resolvedHandle.isNullOrBlank()) {
-                                    HandleCodec.formatDisplayHandle(resolvedHandle)
+                                    HandleCodec.normalizeHandle(resolvedHandle)
                                 } else {
                                     pseudoInput.trim()
                                 }
@@ -866,6 +862,7 @@ fun OnboardingScreen(
                                     scope.launch {
                                         val res = CredentialManagerHelper.signInWithPasswordCredential(context)
                                         res.onSuccess { (username, secret) ->
+                                            reconnectFromPasswordManager = true
                                             val cleanHandle = if (reconnectUseHandle) {
                                                 username.trim().removePrefix("@").takeIf { it.isNotBlank() }
                                             } else {
@@ -926,6 +923,7 @@ fun OnboardingScreen(
                                 value = reconnectKeyInput,
                                 onValueChange = {
                                     reconnectKeyInput = it
+                                    reconnectFromPasswordManager = false
                                     reconnectError = null
                                 },
                                 placeholder = { Text("Ou colle ton code secret") },
@@ -956,13 +954,13 @@ fun OnboardingScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                     Text(
-                                        text = "Pseudo public (@)",
+                                        text = "Nom d'utilisateur",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "Permet à tes amis de te trouver par @",
+                                        text = "Permet à tes amis de te trouver par nom d'utilisateur",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -992,14 +990,40 @@ fun OnboardingScreen(
                         onClick = {
                             val extracted = KeyBackupCodec.extractPrivateKey(reconnectKeyInput)
                                 ?: reconnectKeyInput.trim()
-                            onReconnectWithKey(
-                                extracted,
-                                reconnectPseudoInput.takeIf { it.isNotBlank() },
-                                if (reconnectUseHandle) reconnectHandleInput.takeIf { it.isNotBlank() } else null,
-                                reconnectUseHandle
-                            ) { res ->
-                                res.onFailure { err ->
-                                    reconnectError = err.message ?: "Clé invalide."
+                            val parsed = NostrCrypto.fromPrivateKeyInput(extracted)
+                            if (parsed == null) {
+                                reconnectError = "Clé invalide. Vérifie ton code secret."
+                                return@Button
+                            }
+                            val secretToSave = parsed.nsec
+                            val alreadySaved = reconnectFromPasswordManager ||
+                                CredentialManagerHelper.isSecretMarkedSaved(context, secretToSave) ||
+                                CredentialManagerHelper.isSecretMarkedSaved(context, extracted)
+                            val credentialUsername = when {
+                                reconnectUseHandle && reconnectHandleInput.isNotBlank() ->
+                                    HandleCodec.normalizeHandle(reconnectHandleInput)
+                                reconnectPseudoInput.isNotBlank() -> reconnectPseudoInput.trim()
+                                else -> "Quarrel (${parsed.npub.take(10)})"
+                            }
+                            scope.launch {
+                                if (!alreadySaved && credentialUsername.isNotBlank()) {
+                                    runCatching {
+                                        CredentialManagerHelper.savePasswordCredential(
+                                            context = context,
+                                            username = credentialUsername,
+                                            privateKeySecret = secretToSave
+                                        )
+                                    }
+                                }
+                                onReconnectWithKey(
+                                    extracted,
+                                    reconnectPseudoInput.takeIf { it.isNotBlank() },
+                                    if (reconnectUseHandle) reconnectHandleInput.takeIf { it.isNotBlank() } else null,
+                                    reconnectUseHandle
+                                ) { res ->
+                                    res.onFailure { err ->
+                                        reconnectError = err.message ?: "Clé invalide."
+                                    }
                                 }
                             }
                         },

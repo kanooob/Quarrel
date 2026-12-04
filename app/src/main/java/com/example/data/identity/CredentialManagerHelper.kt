@@ -12,7 +12,35 @@ import androidx.credentials.exceptions.CreateCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
 
+import java.security.MessageDigest
+
 object CredentialManagerHelper {
+
+    private const val PREFS_NAME = "quarrel_saved_credentials"
+    private const val KEY_HASHES = "saved_secret_hashes"
+
+    private fun secretHash(secret: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(secret.trim().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(32)
+    }
+
+    fun isSecretMarkedSaved(context: Context, privateKeySecret: String): Boolean {
+        val clean = privateKeySecret.trim()
+        if (clean.isBlank()) return false
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getStringSet(KEY_HASHES, emptySet()) ?: emptySet()
+        return secretHash(clean) in saved
+    }
+
+    private fun markSecretSaved(context: Context, privateKeySecret: String) {
+        val clean = privateKeySecret.trim()
+        if (clean.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val updated = (prefs.getStringSet(KEY_HASHES, emptySet()) ?: emptySet()).toMutableSet()
+        updated.add(secretHash(clean))
+        prefs.edit().putStringSet(KEY_HASHES, updated).apply()
+    }
 
     fun findActivity(context: Context): Activity? {
         var current: Context? = context
@@ -39,6 +67,7 @@ object CredentialManagerHelper {
                 password = cleanSecret
             )
             manager.createCredential(activity, request)
+            markSecretSaved(context, cleanSecret)
             Result.success(Unit)
         } catch (_: CreateCredentialCancellationException) {
             Result.failure(IllegalStateException("Enregistrement annulé"))
@@ -58,6 +87,7 @@ object CredentialManagerHelper {
             val response = manager.getCredential(activity, request)
             val cred = response.credential
             if (cred is PasswordCredential) {
+                markSecretSaved(context, cred.password)
                 Result.success(cred.id to cred.password)
             } else {
                 Result.failure(IllegalStateException("Identifiant incompatible"))

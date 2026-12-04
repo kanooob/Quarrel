@@ -66,20 +66,34 @@ object FilterService {
     suspend fun fetchLiveWeatherSticker(lat: Double?, lon: Double?): String? = withContext(Dispatchers.IO) {
         val targetLat = lat ?: 48.8566
         val targetLon = lon ?: 2.3522
-        val url = "https://api.open-meteo.com/v1/forecast?latitude=$targetLat&longitude=$targetLon&current_weather=true"
+        val latStr = String.format(java.util.Locale.US, "%.4f", targetLat)
+        val lonStr = String.format(java.util.Locale.US, "%.4f", targetLon)
+        val url = "https://api.open-meteo.com/v1/forecast?latitude=$latStr&longitude=$lonStr&current=temperature_2m,weather_code&current_weather=true&timezone=auto"
         runCatching {
             val req = Request.Builder()
                 .url(url)
+                .header("Accept", "application/json")
+                .header("User-Agent", "QuarrelAndroid/2.0.0")
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body?.string() ?: return@runCatching null
-                val current = JSONObject(body).optJSONObject("current_weather") ?: return@runCatching null
-                val temp = current.optDouble("temperature", Double.NaN)
-                val code = current.optInt("weathercode", -1)
+                val root = JSONObject(body)
+                val current = root.optJSONObject("current")
+                val legacy = root.optJSONObject("current_weather")
+                val temp = when {
+                    current != null && current.has("temperature_2m") -> current.optDouble("temperature_2m", Double.NaN)
+                    legacy != null -> legacy.optDouble("temperature", Double.NaN)
+                    else -> Double.NaN
+                }
+                val code = when {
+                    current != null && current.has("weather_code") -> current.optInt("weather_code", -1)
+                    legacy != null -> legacy.optInt("weathercode", -1)
+                    else -> -1
+                }
                 if (temp.isNaN()) return@runCatching null
                 val icon = weatherCodeToEmoji(code)
-                "$icon ${temp.toInt()}°C"
+                "$icon ${kotlin.math.round(temp).toInt()}°C"
             }
         }.getOrNull()
     }

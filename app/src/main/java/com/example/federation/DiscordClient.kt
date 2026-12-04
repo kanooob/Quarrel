@@ -23,7 +23,11 @@ data class DiscordProfileResult(
 data class DiscordPresenceResult(
     val discordStatus: String,
     val activityType: String,
-    val activityDetail: String
+    val activityDetail: String,
+    val appName: String = "",
+    val details: String = "",
+    val state: String = "",
+    val startedAt: Long = 0L
 )
 
 object DiscordClient {
@@ -92,7 +96,7 @@ object DiscordClient {
             runCatching {
                 val req = Request.Builder()
                     .url("https://api.lanyard.rest/v1/users/$cleanId")
-                    .header("User-Agent", "NexoAndroid/1.0")
+                    .header("User-Agent", "QuarrelAndroid/2.0.0")
                     .get()
                     .build()
                 http.newCall(req).execute().use { resp ->
@@ -113,14 +117,20 @@ object DiscordClient {
 
                     val status = data.optString("discord_status", "offline")
                     var actType = ActivityType.NONE
-                    var actDetail = ""
+                    var appName = ""
+                    var details = ""
+                    var state = ""
+                    var startedAt = 0L
 
                     val spotify = data.optJSONObject("spotify")
                     if (data.optBoolean("listening_to_spotify", false) && spotify != null) {
                         val song = spotify.optString("song", "")
                         val artist = spotify.optString("artist", "")
                         actType = ActivityType.MUSIC
-                        actDetail = listOf(song, artist).filter { it.isNotBlank() }.joinToString(" — ")
+                        appName = "Spotify"
+                        details = song
+                        state = artist
+                        startedAt = spotify.optJSONObject("timestamps")?.optLong("start", 0L) ?: 0L
                     } else {
                         val activities = data.optJSONArray("activities")
                         if (activities != null && activities.length() > 0) {
@@ -131,24 +141,36 @@ object DiscordClient {
                                     val customState = act.optString("state", "")
                                     if (customState.isNotBlank()) {
                                         actType = ActivityType.CHILL
-                                        actDetail = customState
+                                        details = customState
                                         break
                                     }
                                 } else {
-                                    val name = act.optString("name", "")
-                                    val details = act.optString("details", "")
+                                    appName = act.optString("name", "")
+                                    details = act.optString("details", "")
+                                    state = act.optString("state", "")
+                                    startedAt = act.optJSONObject("timestamps")?.optLong("start", 0L) ?: 0L
                                     actType = when (kind) {
+                                        0 -> ActivityType.GAMING
+                                        1 -> ActivityType.STREAMING
                                         2 -> ActivityType.MUSIC
                                         3 -> ActivityType.VIDEO
-                                        0 -> ActivityType.GAMING
+                                        5 -> ActivityType.COMPETING
                                         else -> ActivityType.CHILL
                                     }
-                                    actDetail = listOf(name, details).filter { it.isNotBlank() }.joinToString(" • ")
                                     break
                                 }
                             }
                         }
                     }
+
+                    val encodedDetail = if (actType.isNotBlank()) {
+                        ActivityType.encodeRichDetail(
+                            appName = appName,
+                            details = details,
+                            state = state,
+                            startedAt = startedAt
+                        )
+                    } else ""
 
                     DiscordProfileResult(
                         userId = cleanId,
@@ -157,7 +179,11 @@ object DiscordClient {
                     ) to DiscordPresenceResult(
                         discordStatus = status,
                         activityType = actType,
-                        activityDetail = actDetail.take(80)
+                        activityDetail = encodedDetail,
+                        appName = appName,
+                        details = details,
+                        state = state,
+                        startedAt = startedAt
                     )
                 }
             }
@@ -166,17 +192,28 @@ object DiscordClient {
 
 data class AudioPlaybackState(
     val isPlaying: Boolean,
-    val suggestedActivityType: String
+    val suggestedActivityType: String,
+    val suggestedAppLabel: String = "",
+    val sessionStartedAt: Long = 0L
 )
 
 object AudioPlaybackDetector {
+    @Volatile
+    private var activeSinceMs: Long = 0L
+
+    @Volatile
+    private var lastDetectedType: String = ActivityType.NONE
+
     fun isDevicePlayingAudio(context: Context): Boolean {
         return detectPlayback(context).isPlaying
     }
 
     fun detectPlayback(context: Context): AudioPlaybackState {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            ?: return AudioPlaybackState(false, ActivityType.NONE)
+            ?: return resetAndReturnNone()
+
+        var detectedType = ActivityType.NONE
+        var appLabel = ""
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val configs = runCatching { am.activePlaybackConfigurations }.getOrNull().orEmpty()
@@ -184,20 +221,56 @@ object AudioPlaybackDetector {
                 it.audioAttributes.usage == AudioAttributes.USAGE_GAME
             }
             if (gameConfig != null) {
-                return AudioPlaybackState(true, ActivityType.GAMING)
-            }
-            val mediaConfig = configs.firstOrNull {
-                it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
-            }
-            if (mediaConfig != null) {
-                return AudioPlaybackState(true, ActivityType.MUSIC)
+                detectedType = ActivityType.GAMING
+                appLabel = "Jeu mobile"
+            } else {
+                val movieConfig = configs.firstOrNull {
+                    it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA &&
+                        it.audioAttributes.contentType == AudioAttributes.CONTENT_TYPE_MOVIE
+                }
+                if (movieConfig != null) {
+                    detectedType = ActivityType.VIDEO
+                    appLabel = "Lecteur vidéo"
+                } else {
+                    val mediaConfig = configs.firstOrNull {
+                        it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
+                    }
+                    if (mediaConfig != null) {
+                        detectedType = ActivityType.MUSIC
+                        appLabel = "Lecteur audio"
+                    }
+                }
             }
         }
 
-        val fallbackPlaying = runCatching { am.isMusicActive }.getOrDefault(false)
+        if (detectedType == ActivityType.NONE) {
+            val fallbackPlaying = runCatching { am.isMusicActive }.getOrDefault(false)
+            if (fallbackPlaying) {
+                detectedType = ActivityType.MUSIC
+                appLabel = "Lecteur audio"
+            }
+        }
+
+        if (detectedType == ActivityType.NONE) {
+            return resetAndReturnNone()
+        }
+
+        val now = System.currentTimeMillis()
+        if (activeSinceMs == 0L || lastDetectedType != detectedType) {
+            activeSinceMs = now
+            lastDetectedType = detectedType
+        }
         return AudioPlaybackState(
-            isPlaying = fallbackPlaying,
-            suggestedActivityType = if (fallbackPlaying) ActivityType.MUSIC else ActivityType.NONE
+            isPlaying = true,
+            suggestedActivityType = detectedType,
+            suggestedAppLabel = appLabel,
+            sessionStartedAt = activeSinceMs
         )
+    }
+
+    private fun resetAndReturnNone(): AudioPlaybackState {
+        activeSinceMs = 0L
+        lastDetectedType = ActivityType.NONE
+        return AudioPlaybackState(false, ActivityType.NONE, "", 0L)
     }
 }

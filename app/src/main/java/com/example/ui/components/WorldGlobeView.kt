@@ -88,7 +88,7 @@ data class GlobePin(
 private data class ProjectedPoint(val x: Float, val y: Float, val z: Float)
 
 private const val MIN_ZOOM = 0.8f
-private const val MAX_ZOOM = 18.0f
+private const val MAX_ZOOM = 15.0f
 
 // Dark-mode color matrix (luminance inversion + 180° hue rotation) for standard OSM tiles
 private val DARK_OSM_COLOR_FILTER = ColorFilter.colorMatrix(
@@ -226,6 +226,10 @@ fun WorldGlobeView(
     pins: List<GlobePin>,
     focusLat: Double? = null,
     focusLon: Double? = null,
+    focusZoom: Float? = null,
+    focusTrigger: Int = 0,
+    zoomInTrigger: Int = 0,
+    zoomOutTrigger: Int = 0,
     onPinClick: (GlobePin) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -238,12 +242,34 @@ fun WorldGlobeView(
     var zoom by remember { mutableFloatStateOf(1.1f) }
     var tileReloadTick by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(focusLat, focusLon) {
+    LaunchedEffect(focusLat, focusLon, focusZoom, focusTrigger) {
         if (focusLat != null && focusLon != null) {
             centerLat = focusLat.toFloat().coerceIn(-82f, 82f)
             centerLon = focusLon.toFloat()
-            if (zoom < 4.5f) {
-                zoom = 5.5f
+            if (focusZoom != null && focusTrigger > 0) {
+                zoom = focusZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
+            } else if (zoom < 3.5f) {
+                zoom = 4.2f
+            }
+        }
+    }
+
+    LaunchedEffect(zoomInTrigger) {
+        if (zoomInTrigger > 0) {
+            zoom = if (zoom < 2.0f) {
+                (zoom * 1.28f).coerceAtMost(MAX_ZOOM)
+            } else {
+                (zoom + 1.0f).coerceAtMost(MAX_ZOOM)
+            }
+        }
+    }
+
+    LaunchedEffect(zoomOutTrigger) {
+        if (zoomOutTrigger > 0) {
+            zoom = if (zoom > 3.2f) {
+                (zoom - 1.0f).coerceAtLeast(MIN_ZOOM)
+            } else {
+                (zoom / 1.28f).coerceAtLeast(MIN_ZOOM)
             }
         }
     }
@@ -293,7 +319,8 @@ fun WorldGlobeView(
 
                         if (pastTouchSlop) {
                             if (zoomChange != 1f || panChange != Offset.Zero) {
-                                val nextZoom = (zoom * zoomChange).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                                val dampedZoomChange = 1f + (zoomChange - 1f) * 0.72f
+                                val nextZoom = (zoom * dampedZoomChange).coerceIn(MIN_ZOOM, MAX_ZOOM)
                                 zoom = nextZoom
                                 if (nextZoom >= 2.0f) {
                                     val worldPx = tileDisplayPx.toDouble() * 2.0.pow(nextZoom.toDouble())
@@ -319,7 +346,7 @@ fun WorldGlobeView(
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = {
-                        zoom = if (zoom < 2.2f) 4.5f else (zoom + 2.5f).coerceAtMost(MAX_ZOOM)
+                        zoom = if (zoom < 2.2f) 4.0f else (zoom + 1.1f).coerceAtMost(MAX_ZOOM)
                     }
                 )
             }
@@ -602,49 +629,6 @@ fun WorldGlobeView(
                 color = Color.White.copy(alpha = 0.8f),
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
             )
-        }
-
-        // Deep Zoom Controls (up to street-level Z=18)
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            IconButton(
-                onClick = {
-                    zoom = if (zoom < 2.0f) {
-                        (zoom * 1.45f).coerceAtMost(MAX_ZOOM)
-                    } else {
-                        (zoom + 1.5f).coerceAtMost(MAX_ZOOM)
-                    }
-                },
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
-                    .minimumInteractiveComponentSize()
-                    .testTag("map_zoom_in_button")
-            ) {
-                Icon(Icons.Filled.Add, contentDescription = "Zoom avant", tint = SnapYellow)
-            }
-            IconButton(
-                onClick = {
-                    zoom = if (zoom > 3.5f) {
-                        (zoom - 1.5f).coerceAtLeast(MIN_ZOOM)
-                    } else {
-                        (zoom / 1.45f).coerceAtLeast(MIN_ZOOM)
-                    }
-                },
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
-                    .minimumInteractiveComponentSize()
-                    .testTag("map_zoom_out_button")
-            ) {
-                Icon(Icons.Filled.Remove, contentDescription = "Zoom arrière", tint = Color.White)
-            }
         }
     }
 }

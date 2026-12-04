@@ -34,6 +34,8 @@ object HandleCodec {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return false
         if (trimmed.startsWith("npub1", ignoreCase = true)) return false
+        if (trimmed.startsWith("quarrel://", ignoreCase = true)) return false
+        if (trimmed.startsWith("QUARREL1:", ignoreCase = true)) return false
         if (trimmed.startsWith("nexo://", ignoreCase = true)) return false
         if (trimmed.startsWith("NEXO1:", ignoreCase = true)) return false
         return normalizeHandle(trimmed).isNotEmpty()
