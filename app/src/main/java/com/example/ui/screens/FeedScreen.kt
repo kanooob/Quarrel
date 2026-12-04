@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Group
@@ -110,6 +111,7 @@ fun FeedScreen(
     onOpenCameraTab: () -> Unit,
     onPublishTextPost: (String) -> Unit,
     onToggleLike: (String) -> Unit,
+    onEditPost: (String, String) -> Unit,
     onDeletePost: (String) -> Unit,
     onReplyToPost: (FeedPostEntity, PeerEntity?) -> Unit,
     onOpenPeerProfile: (PeerEntity) -> Unit,
@@ -121,6 +123,7 @@ fun FeedScreen(
 ) {
     var draftText by remember { mutableStateOf("") }
     var zoomedImageModel by remember { mutableStateOf<Any?>(null) }
+    var postToEdit by remember { mutableStateOf<FeedPostEntity?>(null) }
     var postToDeleteId by remember { mutableStateOf<String?>(null) }
     var pendingServerPeerToReject by remember { mutableStateOf<PeerEntity?>(null) }
     var pendingP2pPeerToDismiss by remember { mutableStateOf<PeerInvitePayload?>(null) }
@@ -443,6 +446,7 @@ fun FeedScreen(
                         showActivity = showActivity,
                         myAvatarPath = identity?.avatarPath,
                         onToggleLike = { onToggleLike(post.id) },
+                        onEdit = { postToEdit = post },
                         onDelete = { postToDeleteId = post.id },
                         onAvatarClick = {
                             if (isMine) {
@@ -501,6 +505,72 @@ fun FeedScreen(
                 }
             }
         }
+    }
+
+    postToEdit?.let { targetPost ->
+        val hasImage = !targetPost.imagePath.isNullOrBlank() || !targetPost.remoteImageUrl.isNullOrBlank()
+        var editedCaption by remember(targetPost.id) { mutableStateOf(targetPost.caption) }
+        val trimmedCaption = editedCaption.trim()
+        val canSave = trimmedCaption != targetPost.caption.trim() && (trimmedCaption.isNotEmpty() || hasImage)
+
+        AlertDialog(
+            onDismissRequest = { postToEdit = null },
+            title = { Text("Modifier la publication") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editedCaption,
+                        onValueChange = { if (it.length <= 280) editedCaption = it },
+                        placeholder = {
+                            Text(
+                                if (hasImage) "Ajouter ou modifier une légende…"
+                                else "Écris ton message…"
+                            )
+                        },
+                        minLines = 2,
+                        maxLines = 5,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("feed_edit_post_input"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = SnapYellow,
+                            focusedLabelColor = SnapYellow
+                        )
+                    )
+                    Text(
+                        text = "${editedCaption.length}/280",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.End)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onEditPost(targetPost.id, trimmedCaption)
+                        postToEdit = null
+                    },
+                    enabled = canSave,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SnapYellow,
+                        contentColor = SnapYellowInk
+                    ),
+                    modifier = Modifier.testTag("feed_edit_post_confirm")
+                ) {
+                    Text("Enregistrer", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { postToEdit = null },
+                    modifier = Modifier.testTag("feed_edit_post_cancel")
+                ) {
+                    Text("Annuler")
+                }
+            }
+        )
     }
 
     postToDeleteId?.let { targetPostId ->
@@ -700,6 +770,7 @@ private fun FeedPostCard(
     showActivity: Boolean,
     myAvatarPath: String?,
     onToggleLike: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
     onAvatarClick: () -> Unit,
     onReplyWithPost: () -> Unit,
@@ -767,7 +838,10 @@ private fun FeedPostCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = formatRelativeTime(post.timestamp),
+                            text = buildString {
+                                append(formatRelativeTime(post.timestamp))
+                                if (post.isEdited) append(" • Modifié")
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -798,8 +872,22 @@ private fun FeedPostCard(
                     }
                     if (isMine) {
                         IconButton(
+                            onClick = onEdit,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("feed_post_edit_${post.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Edit,
+                                contentDescription = "Modifier",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
                             onClick = onDelete,
-                            modifier = Modifier.minimumInteractiveComponentSize()
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("feed_post_delete_${post.id}")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.DeleteOutline,

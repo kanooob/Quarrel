@@ -535,6 +535,7 @@ fun NexoAppRoot(
                                         onOpenCameraTab = { selectMainTab(NexoRoutes.CAMERA) },
                                         onPublishTextPost = { text -> viewModel.publishTextPost(text) },
                                         onToggleLike = { viewModel.toggleLike(it) },
+                                        onEditPost = { postId, newCaption -> viewModel.editPost(postId, newCaption) },
                                         onDeletePost = { viewModel.deletePost(it) },
                                         onReplyToPost = { post, peer ->
                                             viewModel.openReplyFromFeedPost(post, peer) { targetPeerId ->

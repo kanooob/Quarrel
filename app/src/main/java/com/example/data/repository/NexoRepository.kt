@@ -1129,6 +1129,9 @@ class NexoRepository(
             put("caption", post.caption)
             put("filterName", post.filterName ?: "")
             put("timestamp", post.timestamp)
+            if (post.isEdited) {
+                put("isEdited", true)
+            }
             if (imageBytes != null) {
                 put("imageBase64", Base64.encodeToString(imageBytes, Base64.NO_WRAP))
             }
@@ -1161,6 +1164,17 @@ class NexoRepository(
                     when (json.optString("ctrl")) {
                         "edit" -> {
                             editChatMessage(json.getString("targetId"), json.getString("newText"))
+                            return true
+                        }
+                        "edit_post" -> {
+                            val targetId = json.optString("targetId", "")
+                            val newCaption = json.optString("newCaption", "")
+                            if (targetId.isNotBlank()) {
+                                val existing = feedDao.getPostById(targetId)
+                                if (existing != null && existing.authorId == senderId) {
+                                    editFeedPost(targetId, newCaption)
+                                }
+                            }
                             return true
                         }
                         "delete" -> {
@@ -1264,6 +1278,7 @@ class NexoRepository(
                     val caption = json.optString("caption", "")
                     val filterName = json.optString("filterName", "").ifBlank { null }
                     val timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    val isEdited = json.optBoolean("isEdited", false)
                     val imgBase64 = json.optString("imageBase64", "")
                     val savedPath = if (imgBase64.isNotBlank()) {
                         saveMediaBytes(Base64.decode(imgBase64, Base64.DEFAULT), "post")
@@ -1278,7 +1293,8 @@ class NexoRepository(
                             imagePath = savedPath,
                             filterName = filterName,
                             timestamp = timestamp,
-                            sourceType = PostSourceType.P2P
+                            sourceType = PostSourceType.P2P,
+                            isEdited = isEdited
                         )
                     )
                     if (rowId != -1L) {
@@ -1321,7 +1337,8 @@ class NexoRepository(
                         incoming.copy(
                             isLikedByMe = existing.isLikedByMe || incoming.isLikedByMe,
                             likesCount = maxOf(existing.likesCount, incoming.likesCount),
-                            imagePath = existing.imagePath ?: incoming.imagePath
+                            imagePath = existing.imagePath ?: incoming.imagePath,
+                            isEdited = existing.isEdited || incoming.isEdited
                         )
                     )
                 )
@@ -1368,6 +1385,18 @@ class NexoRepository(
         val newCount = if (newLiked) post.likesCount + 1 else (post.likesCount - 1).coerceAtLeast(0)
         feedDao.updateLike(postId, newLiked, newCount)
         return post.copy(isLikedByMe = newLiked, likesCount = newCount)
+    }
+
+    suspend fun getPostById(postId: String): FeedPostEntity? =
+        feedDao.getPostById(postId)
+
+    suspend fun editFeedPost(postId: String, newCaption: String): FeedPostEntity? {
+        val existing = feedDao.getPostById(postId) ?: return null
+        val cleaned = newCaption.trim()
+        val hasImage = !existing.imagePath.isNullOrBlank() || !existing.remoteImageUrl.isNullOrBlank()
+        if (cleaned.isEmpty() && !hasImage) return null
+        feedDao.editPost(postId, cleaned)
+        return existing.copy(caption = cleaned, isEdited = true)
     }
 
     suspend fun deletePost(postId: String) {

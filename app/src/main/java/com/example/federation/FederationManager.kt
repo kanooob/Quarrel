@@ -458,6 +458,25 @@ class FederationManager(
                                                     repository.editChatMessage(targetId, newText)
                                                 }
                                             }
+                                            "edit_post" -> {
+                                                val targetId = json.optString("targetId", "")
+                                                val newCaption = json.optString("newCaption", "")
+                                                if (targetId.isNotBlank()) {
+                                                    val existing = repository.getPostById(targetId)
+                                                    val canEdit = existing != null && (
+                                                        if (isMine) {
+                                                            existing.authorId == me.peerId ||
+                                                                existing.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+                                                        } else {
+                                                            existing.authorNostrPubHex.equals(item.senderPubHex, ignoreCase = true) ||
+                                                                (existingPeer != null && existing.authorId == existingPeer.peerId)
+                                                        }
+                                                    )
+                                                    if (canEdit) {
+                                                        repository.editFeedPost(targetId, newCaption)
+                                                    }
+                                                }
+                                            }
                                             "delete" -> {
                                                 val targetId = json.optString("targetId", "")
                                                 if (targetId.isNotBlank()) {
@@ -651,6 +670,35 @@ class FederationManager(
 
         serversReached
     }
+
+    suspend fun broadcastEditPostToServers(postId: String, newCaption: String) =
+        withContext(Dispatchers.IO) {
+            val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+            if (relays.isEmpty()) return@withContext
+            val me = repository.getOrCreateIdentity()
+            if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+            val photoPeers = repository.getApprovedServerPeersForPhotosOnce()
+            val payload = JSONObject().apply {
+                put("nx", "edit_post")
+                put("targetId", postId)
+                put("newCaption", newCaption)
+                put("ts", System.currentTimeMillis())
+            }.toString()
+            val recipientKeys = (photoPeers.mapNotNull { it.nostrPubHex } + me.nostrPublicKeyHex)
+                .filter { it.isNotBlank() }
+                .distinct()
+            for (recipientHex in recipientKeys) {
+                val ev = NostrCrypto.createGiftWrappedEvent(
+                    senderPrivHex = me.nostrPrivateKeyHex,
+                    recipientPubHex = recipientHex,
+                    content = payload,
+                    rumorTags = listOf(listOf("p", recipientHex))
+                )
+                for (relay in relays) {
+                    nostrClient.publishEvent(relay.url, ev)
+                }
+            }
+        }
 
     suspend fun sendEncryptedServerChat(
         peer: PeerEntity,

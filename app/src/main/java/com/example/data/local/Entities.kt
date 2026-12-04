@@ -243,7 +243,8 @@ data class FeedPostEntity(
     val snapDurationSec: Int = 0,
     val expiresAt: Long = 0L,
     val snapViewed: Boolean = false,
-    val authorNostrPubHex: String? = null
+    val authorNostrPubHex: String? = null,
+    val isEdited: Boolean = false
 )
 
 @Entity(tableName = "outbox_packets")

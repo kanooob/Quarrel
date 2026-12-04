@@ -1491,6 +1491,25 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun editPost(postId: String, newCaption: String) {
+        viewModelScope.launch {
+            val updated = repository.editFeedPost(postId, newCaption) ?: return@launch
+            val ctrlPayload = JSONObject().apply {
+                put("ctrl", "edit_post")
+                put("targetId", postId)
+                put("newCaption", updated.caption)
+            }
+            val p2pPeers = repository.getAllPeersOnce()
+            for (peer in p2pPeers) {
+                if (peer.isApproved && peer.allowPhotos && !peer.isGroup && peer.publicKeyBase64.isNotBlank()) {
+                    p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload)
+                }
+            }
+            federationManager.broadcastEditPostToServers(postId, updated.caption)
+            _feedbackMessage.value = "Publication modifiée"
+        }
+    }
+
     fun deletePost(postId: String) {
         viewModelScope.launch {
             repository.deletePost(postId)

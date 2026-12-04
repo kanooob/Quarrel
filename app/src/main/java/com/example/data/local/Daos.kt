@@ -221,6 +221,9 @@ interface FeedPostDao {
     @Query("DELETE FROM feed_posts WHERE serverUrl = :serverUrl")
     suspend fun deletePostsByServer(serverUrl: String)
 
+    @Query("UPDATE feed_posts SET caption = :newCaption, isEdited = 1 WHERE id = :postId")
+    suspend fun editPost(postId: String, newCaption: String)
+
     @Query("DELETE FROM feed_posts WHERE id = :postId")
     suspend fun deletePostById(postId: String)
 }
