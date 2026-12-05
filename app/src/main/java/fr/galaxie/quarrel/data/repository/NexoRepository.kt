@@ -1,0 +1,1775 @@
+package fr.galaxie.quarrel.data.repository
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import fr.galaxie.quarrel.crypto.CryptoManager
+import fr.galaxie.quarrel.crypto.HandleCodec
+import fr.galaxie.quarrel.crypto.NostrCrypto
+import fr.galaxie.quarrel.data.identity.IdentityStore
+import fr.galaxie.quarrel.data.identity.LocalIdentity
+import fr.galaxie.quarrel.data.identity.SavedAccountSummary
+import fr.galaxie.quarrel.data.local.ChatMessageDao
+import fr.galaxie.quarrel.data.local.ChatMessageEntity
+import fr.galaxie.quarrel.data.local.DeliveryStatus
+import fr.galaxie.quarrel.data.local.FeedPostDao
+import fr.galaxie.quarrel.data.local.FeedPostEntity
+import fr.galaxie.quarrel.data.local.GroupAutoAddPolicy
+import fr.galaxie.quarrel.data.local.NexoDatabase
+import fr.galaxie.quarrel.data.local.OutboxDao
+import fr.galaxie.quarrel.data.local.OutboxPacketEntity
+import fr.galaxie.quarrel.data.local.PacketKind
+import fr.galaxie.quarrel.data.local.PeerDao
+import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.data.local.PeerProtocol
+import fr.galaxie.quarrel.data.local.PostSourceType
+import fr.galaxie.quarrel.data.local.ServerDao
+import fr.galaxie.quarrel.data.local.ServerEntity
+import fr.galaxie.quarrel.data.local.ServerStatus
+import fr.galaxie.quarrel.data.local.ServerType
+import fr.galaxie.quarrel.notifications.NexoNotificationHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.Calendar
+import java.util.UUID
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class NexoRepository(
+    private val context: Context,
+    @Suppress("UNUSED_PARAMETER") initialDatabase: NexoDatabase,
+    val identityStore: IdentityStore
+) {
+    private fun currentDb(): NexoDatabase =
+        NexoDatabase.getInstance(context, identityStore.currentDbName)
+
+    private val activeDbFlow: Flow<NexoDatabase> = identityStore.activeDbNameFlow
+        .map { dbName -> NexoDatabase.getInstance(context, dbName) }
+
+    private val peerDao: PeerDao get() = currentDb().peerDao()
+    private val chatDao: ChatMessageDao get() = currentDb().chatMessageDao()
+    private val feedDao: FeedPostDao get() = currentDb().feedPostDao()
+    private val outboxDao: OutboxDao get() = currentDb().outboxDao()
+    private val serverDao: ServerDao get() = currentDb().serverDao()
+
+    private val mediaDir: File by lazy {
+        File(context.filesDir, "media").apply { mkdirs() }
+    }
+
+    @Volatile
+    var activeChatPeerId: String? = null
+
+    val identityFlow: Flow<LocalIdentity?> = identityStore.identityFlow
+    val savedAccountsFlow: Flow<List<SavedAccountSummary>> = identityStore.savedAccountsFlow
+    val canCancelAddAccountFlow: Flow<Boolean> = identityStore.canCancelAddAccountFlow
+
+    val approvedPeersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observeApprovedPeers() }
+    val pendingPeersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observePendingPeers() }
+    val blockedPeersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observeBlockedPeers() }
+    val peersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observeApprovedPeers() }
+    val allMessagesFlow: Flow<List<ChatMessageEntity>> = activeDbFlow.flatMapLatest { it.chatMessageDao().observeAllMessages() }
+    val pendingOutboxCountFlow: Flow<Int> = activeDbFlow.flatMapLatest { it.outboxDao().observeTotalPendingCount() }
+    val serversFlow: Flow<List<ServerEntity>> = activeDbFlow.flatMapLatest { it.serverDao().observeAllServers() }
+
+    fun observeApprovedFriendsFeed(myPeerId: String, myNostrPubHex: String): Flow<List<FeedPostEntity>> =
+        activeDbFlow.flatMapLatest { it.feedPostDao().observeApprovedFriendsFeed(myPeerId, myNostrPubHex) }
+
+    fun observePeer(peerId: String): Flow<PeerEntity?> =
+        activeDbFlow.flatMapLatest { it.peerDao().observePeerById(peerId) }
+
+    fun observeMessagesForPeer(peerId: String): Flow<List<ChatMessageEntity>> =
+        activeDbFlow.flatMapLatest { it.chatMessageDao().observeMessagesForPeer(peerId) }
+
+    suspend fun getOrCreateIdentity(): LocalIdentity = identityStore.getOrCreateIdentity()
+
+    suspend fun updateDisplayName(name: String) = identityStore.updateDisplayName(name)
+
+    suspend fun updateHandle(rawHandle: String): String = identityStore.updateHandle(rawHandle)
+
+    suspend fun setUseHandle(enabled: Boolean) = identityStore.setUseHandle(enabled)
+
+    suspend fun setOnboarded(onboarded: Boolean) = identityStore.setOnboarded(onboarded)
+
+    suspend fun setNotificationsEnabled(enabled: Boolean) = identityStore.setNotificationsEnabled(enabled)
+
+    suspend fun setGroupAutoAddPolicy(policy: String) = identityStore.setGroupAutoAddPolicy(policy)
+
+    suspend fun setNotifyDirectChats(enabled: Boolean) = identityStore.setNotifyDirectChats(enabled)
+
+    suspend fun setNotifyGroupChats(enabled: Boolean) = identityStore.setNotifyGroupChats(enabled)
+
+    suspend fun setNotifyFriendPhotos(enabled: Boolean) = identityStore.setNotifyFriendPhotos(enabled)
+
+    suspend fun setNotifyFriendRequests(enabled: Boolean) = identityStore.setNotifyFriendRequests(enabled)
+
+    suspend fun setLastVaultSyncAt(tsSeconds: Long) = identityStore.setLastVaultSyncAt(tsSeconds)
+
+    suspend fun setAutoDeleteHours(hours: Int) = identityStore.setAutoDeleteHours(hours)
+
+    suspend fun setActivityStatus(type: String, detail: String) =
+        identityStore.setActivityStatus(type, detail)
+
+    suspend fun setShareActivityStatus(enabled: Boolean) =
+        identityStore.setShareActivityStatus(enabled)
+
+    suspend fun setShowStreaksAndScore(enabled: Boolean) =
+        identityStore.setShowStreaksAndScore(enabled)
+
+    suspend fun setShareLocation(enabled: Boolean) =
+        identityStore.setShareLocation(enabled)
+
+    suspend fun setSharePreciseLocation(enabled: Boolean) =
+        identityStore.setSharePreciseLocation(enabled)
+
+    suspend fun setShowMapFeature(enabled: Boolean) =
+        identityStore.setShowMapFeature(enabled)
+
+    suspend fun setEnableExternalFilters(enabled: Boolean) =
+        identityStore.setEnableExternalFilters(enabled)
+
+    suspend fun setPublicDirectoryEnabled(enabled: Boolean) =
+        identityStore.setPublicDirectoryEnabled(enabled)
+
+    suspend fun updateMyLocation(lat: Double?, lon: Double?, label: String) =
+        identityStore.updateMyLocation(lat, lon, label)
+
+    suspend fun setAppLockPin(pin: String) = identityStore.setAppLockPin(pin)
+
+    suspend fun setAppLockBiometricEnabled(enabled: Boolean) =
+        identityStore.setAppLockBiometricEnabled(enabled)
+
+    suspend fun disableAppLock() = identityStore.disableAppLock()
+
+    suspend fun setAutoDetectAudioActivity(enabled: Boolean) =
+        identityStore.setAutoDetectAudioActivity(enabled)
+
+    suspend fun setDiscordAccount(
+        userId: String,
+        username: String,
+        accessToken: String,
+        status: String = "online"
+    ) = identityStore.setDiscordAccount(userId, username, accessToken, status)
+
+    suspend fun updateDiscordStatus(status: String) = identityStore.updateDiscordStatus(status)
+
+    suspend fun clearDiscordAccount() = identityStore.clearDiscordAccount()
+
+    suspend fun isHandleTakenLocally(normHandle: String, myNostrPubHex: String): Boolean {
+        val cleaned = HandleCodec.normalizeHandle(normHandle)
+        if (cleaned.isBlank()) return false
+        val peer = peerDao.getPeerByHandle(cleaned) ?: return false
+        return !peer.nostrPubHex.equals(myNostrPubHex, ignoreCase = true)
+    }
+
+    suspend fun saveMyProfilePhoto(bitmap: Bitmap): String = withContext(Dispatchers.IO) {
+        val file = File(mediaDir, "avatar_me_${System.currentTimeMillis()}.jpg")
+        val scaled = scaleSquareAvatar(bitmap, 320)
+        file.outputStream().use { out ->
+            scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)
+        }
+        if (scaled != bitmap) scaled.recycle()
+        identityStore.setAvatarPath(file.absolutePath)
+        file.absolutePath
+    }
+
+    suspend fun getMyCompactAvatarBytes(): ByteArray? = withContext(Dispatchers.IO) {
+        val me = getOrCreateIdentity()
+        val path = me.avatarPath ?: return@withContext null
+        val file = File(path)
+        if (!file.exists()) return@withContext null
+        runCatching {
+            val bmp = BitmapFactory.decodeFile(path) ?: return@runCatching null
+            val small = scaleSquareAvatar(bmp, 128)
+            val out = ByteArrayOutputStream()
+            small.compress(Bitmap.CompressFormat.JPEG, 60, out)
+            if (small != bmp) small.recycle()
+            bmp.recycle()
+            out.toByteArray()
+        }.getOrNull()
+    }
+
+    suspend fun updatePeerAvatarFromBytes(peerId: String, bytes: ByteArray?) {
+        if (bytes == null || bytes.isEmpty()) return
+        val path = saveMediaBytes(bytes, "avatar_${peerId.take(8)}")
+        peerDao.updatePeerAvatar(peerId, path)
+    }
+
+    suspend fun importNostrPrivateKey(
+        raw: String,
+        newDisplayName: String? = null,
+        newHandle: String? = null
+    ): Result<LocalIdentity> =
+        identityStore.importNostrPrivateKey(raw, newDisplayName, newHandle)
+
+    suspend fun switchToAccount(accountId: String): Boolean = identityStore.switchToAccount(accountId)
+
+    suspend fun startAddNewAccountFlow(): LocalIdentity = identityStore.startAddNewAccountFlow()
+
+    suspend fun cancelAddNewAccountFlow(): Boolean = identityStore.cancelAddNewAccountFlow()
+
+    suspend fun removeSavedAccount(accountId: String) = withContext(Dispatchers.IO) {
+        val dbName = identityStore.removeSavedAccount(accountId)
+        if (!dbName.isNullOrBlank()) {
+            NexoDatabase.closeAndRemove(dbName)
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    suspend fun logoutToWelcome() = withContext(Dispatchers.IO) {
+        val currentPeers = peerDao.getAllPeersOnce()
+        for (p in currentPeers) {
+            outboxDao.deletePacketsForPeer(p.peerId)
+            chatDao.deleteConversation(p.peerId)
+            feedDao.deletePostsByAuthor(p.peerId)
+            peerDao.deletePeer(p.peerId)
+        }
+        val me = getOrCreateIdentity()
+        feedDao.deletePostsByAuthor(me.peerId)
+        identityStore.regenerateFreshDraftAccount()
+    }
+
+    suspend fun getAllPeersOnce(): List<PeerEntity> = peerDao.getAllP2pPeersOnce()
+
+    suspend fun getAllP2pPeersForPhotosOnce(): List<PeerEntity> = peerDao.getAllP2pPeersForPhotosOnce()
+
+    suspend fun getApprovedServerPeersOnce(): List<PeerEntity> = peerDao.getApprovedServerPeersOnce()
+
+    suspend fun getApprovedServerPeersForPhotosOnce(): List<PeerEntity> =
+        peerDao.getApprovedServerPeersForPhotosOnce()
+
+    suspend fun getAllPeersIncludingGroupsOnce(): List<PeerEntity> = peerDao.getAllPeersOnce()
+
+    suspend fun getBlockedPeersOnce(): List<PeerEntity> = peerDao.getBlockedPeersOnce()
+
+    suspend fun getPeerById(peerId: String): PeerEntity? = peerDao.getPeerById(peerId)
+
+    suspend fun getPeerByNostrPubHex(pubHex: String): PeerEntity? = peerDao.getPeerByNostrPubHex(pubHex)
+
+    suspend fun addOrUpdatePeer(
+        peerId: String,
+        displayName: String,
+        publicKeyBase64: String,
+        host: String,
+        port: Int,
+        nostrPubHex: String = "",
+        handle: String = "",
+        isApproved: Boolean = true
+    ): PeerEntity {
+        val existing = peerDao.getPeerById(peerId)
+        val normHandle = HandleCodec.normalizeHandle(handle)
+        val updated = if (existing != null) {
+            existing.copy(
+                displayName = if (existing.hasCustomNickname) existing.displayName else displayName.ifBlank { existing.displayName },
+                publicKeyBase64 = publicKeyBase64.ifBlank { existing.publicKeyBase64 },
+                lastHost = host.ifBlank { existing.lastHost },
+                lastPort = if (port > 0) port else existing.lastPort,
+                nostrPubHex = nostrPubHex.ifBlank { existing.nostrPubHex ?: "" }.ifBlank { null },
+                handle = normHandle.ifBlank { existing.handle },
+                isApproved = existing.isApproved || isApproved,
+                protocol = PeerProtocol.P2P
+            )
+        } else {
+            PeerEntity(
+                peerId = peerId,
+                displayName = displayName,
+                publicKeyBase64 = publicKeyBase64,
+                lastHost = host,
+                lastPort = port,
+                isOnline = false,
+                lastSeenAt = 0L,
+                protocol = PeerProtocol.P2P,
+                nostrPubHex = nostrPubHex.ifBlank { null },
+                handle = normHandle,
+                isApproved = isApproved
+            )
+        }
+        peerDao.upsertPeer(updated)
+        return updated
+    }
+
+    suspend fun addOrUpdateNostrContact(
+        pubHex: String,
+        displayName: String? = null,
+        handle: String? = null,
+        avatarBytes: ByteArray? = null,
+        isApproved: Boolean = true,
+        isCustomNickname: Boolean = false
+    ): PeerEntity {
+        val normalizedHex = pubHex.lowercase()
+        val normHandle = handle?.let { HandleCodec.normalizeHandle(it) } ?: ""
+        val existingByHex = peerDao.getPeerByNostrPubHex(normalizedHex)
+        val savedAvatarPath = avatarBytes?.let { saveMediaBytes(it, "avatar_${normalizedHex.take(8)}") }
+
+        if (existingByHex != null) {
+            if (existingByHex.isBlocked && !isApproved) {
+                return existingByHex
+            }
+            val cleanIncoming = displayName?.trim()?.take(28)?.takeIf { it.isNotBlank() }
+            val nextDisplayName = when {
+                isCustomNickname && cleanIncoming != null -> cleanIncoming
+                existingByHex.hasCustomNickname -> existingByHex.displayName
+                cleanIncoming != null -> cleanIncoming
+                else -> existingByHex.displayName
+            }
+            val updated = existingByHex.copy(
+                displayName = nextDisplayName,
+                handle = normHandle.ifBlank { existingByHex.handle },
+                avatarPath = savedAvatarPath ?: existingByHex.avatarPath,
+                nostrPubHex = normalizedHex,
+                isApproved = existingByHex.isApproved || isApproved,
+                hasCustomNickname = existingByHex.hasCustomNickname || (isCustomNickname && cleanIncoming != null)
+            )
+            peerDao.upsertPeer(updated)
+            return updated
+        }
+
+        val peerId = "nostr_${normalizedHex.take(16)}"
+        val npubShort = NostrCrypto.hexToNpub(normalizedHex).take(14) + "…"
+        val cleanIncoming = displayName?.trim()?.take(28)?.takeIf { it.isNotBlank() }
+        val finalName = cleanIncoming ?: npubShort
+        val created = PeerEntity(
+            peerId = peerId,
+            displayName = finalName,
+            publicKeyBase64 = "",
+            lastHost = "Serveur privé",
+            lastPort = 443,
+            isOnline = false,
+            lastSeenAt = 0L,
+            protocol = PeerProtocol.NOSTR,
+            nostrPubHex = normalizedHex,
+            handle = normHandle,
+            avatarPath = savedAvatarPath,
+            isApproved = isApproved,
+            hasCustomNickname = isCustomNickname && cleanIncoming != null
+        )
+        peerDao.upsertPeer(created)
+        val me = getOrCreateIdentity()
+        if (!isApproved && me.notificationsEnabled && me.notifyFriendRequests) {
+            NexoNotificationHelper.notifyFriendAccessRequest(context, peerId, finalName)
+        }
+        return created
+    }
+
+    suspend fun createGroup(
+        groupName: String,
+        memberPeers: List<PeerEntity>,
+        avatarBitmap: Bitmap? = null
+    ): PeerEntity {
+        val me = getOrCreateIdentity()
+        val groupId = "group_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        val memberHexes = memberPeers.mapNotNull { it.nostrPubHex?.lowercase() }
+            .plus(me.nostrPublicKeyHex.lowercase())
+            .filter { it.isNotBlank() }
+            .distinct()
+        val memberPeerIds = memberPeers.map { it.peerId }.plus(me.peerId).distinct()
+        val membersJson = JSONObject().apply {
+            put("hexes", JSONArray(memberHexes))
+            put("peerIds", JSONArray(memberPeerIds))
+        }.toString()
+
+        val avatarPath = avatarBitmap?.let { bmp ->
+            val f = File(mediaDir, "avatar_${groupId}.jpg")
+            val scaled = scaleSquareAvatar(bmp, 320)
+            f.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            if (scaled != bmp) scaled.recycle()
+            f.absolutePath
+        }
+
+        val entity = PeerEntity(
+            peerId = groupId,
+            displayName = groupName.trim().ifBlank { "Nouveau groupe" },
+            publicKeyBase64 = "",
+            lastHost = "Groupe chiffré",
+            lastPort = 0,
+            isOnline = true,
+            lastSeenAt = System.currentTimeMillis(),
+            protocol = PeerProtocol.NOSTR,
+            nostrPubHex = null,
+            isApproved = true,
+            allowPhotos = true,
+            avatarPath = avatarPath,
+            isGroup = true,
+            groupMembersJson = membersJson
+        )
+        peerDao.upsertPeer(entity)
+        return entity
+    }
+
+    suspend fun updateGroup(
+        groupId: String,
+        newName: String,
+        memberPeers: List<PeerEntity>,
+        newAvatarBitmap: Bitmap? = null
+    ): PeerEntity? = withContext(Dispatchers.IO) {
+        val existing = peerDao.getPeerById(groupId) ?: return@withContext null
+        val me = getOrCreateIdentity()
+        val memberHexes = memberPeers.mapNotNull { it.nostrPubHex?.lowercase() }
+            .plus(me.nostrPublicKeyHex.lowercase())
+            .filter { it.isNotBlank() }
+            .distinct()
+        val memberPeerIds = memberPeers.map { it.peerId }.plus(me.peerId).distinct()
+        val membersJson = JSONObject().apply {
+            put("hexes", JSONArray(memberHexes))
+            put("peerIds", JSONArray(memberPeerIds))
+        }.toString()
+
+        val avatarPath = newAvatarBitmap?.let { bmp ->
+            val f = File(mediaDir, "avatar_${groupId}_${System.currentTimeMillis()}.jpg")
+            val scaled = scaleSquareAvatar(bmp, 320)
+            f.outputStream().use { scaled.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            if (scaled != bmp) scaled.recycle()
+            f.absolutePath
+        } ?: existing.avatarPath
+
+        val updated = existing.copy(
+            displayName = newName.trim().ifBlank { existing.displayName },
+            avatarPath = avatarPath,
+            groupMembersJson = membersJson,
+            lastSeenAt = System.currentTimeMillis()
+        )
+        peerDao.upsertPeer(updated)
+        updated
+    }
+
+    suspend fun getCompactAvatarBytesForPath(path: String?): ByteArray? = withContext(Dispatchers.IO) {
+        if (path.isNullOrBlank()) return@withContext null
+        val file = File(path)
+        if (!file.exists()) return@withContext null
+        runCatching {
+            val bmp = BitmapFactory.decodeFile(path) ?: return@runCatching null
+            val small = scaleSquareAvatar(bmp, 128)
+            val out = ByteArrayOutputStream()
+            small.compress(Bitmap.CompressFormat.JPEG, 60, out)
+            if (small != bmp) small.recycle()
+            bmp.recycle()
+            out.toByteArray()
+        }.getOrNull()
+    }
+
+    suspend fun ensureIncomingGroupExists(
+        groupId: String,
+        groupName: String,
+        memberHexes: List<String>,
+        avatarBytes: ByteArray? = null
+    ): PeerEntity {
+        val normalizedId = if (groupId.startsWith("group_")) groupId else "group_$groupId"
+        val existing = peerDao.getPeerById(normalizedId)
+        val me = getOrCreateIdentity()
+        val allHexes = (memberHexes.map { it.lowercase() } + me.nostrPublicKeyHex.lowercase())
+            .filter { it.isNotBlank() }
+            .distinct()
+        val membersJson = JSONObject().apply {
+            put("hexes", JSONArray(allHexes))
+            put("peerIds", JSONArray(emptyList<String>()))
+        }.toString()
+        val savedAvatar = avatarBytes?.let { saveMediaBytes(it, "avatar_${normalizedId.take(10)}") }
+
+        if (existing != null) {
+            val updated = existing.copy(
+                displayName = groupName.ifBlank { existing.displayName },
+                groupMembersJson = membersJson,
+                avatarPath = savedAvatar ?: existing.avatarPath,
+                lastSeenAt = System.currentTimeMillis()
+            )
+            peerDao.upsertPeer(updated)
+            return updated
+        }
+
+        val created = PeerEntity(
+            peerId = normalizedId,
+            displayName = groupName.ifBlank { "Groupe" },
+            publicKeyBase64 = "",
+            lastHost = "Groupe chiffré",
+            lastPort = 0,
+            isOnline = true,
+            lastSeenAt = System.currentTimeMillis(),
+            protocol = PeerProtocol.NOSTR,
+            avatarPath = savedAvatar,
+            isApproved = true,
+            isGroup = true,
+            groupMembersJson = membersJson
+        )
+        peerDao.upsertPeer(created)
+        return created
+    }
+
+    fun extractGroupMemberHexes(group: PeerEntity): List<String> {
+        if (!group.isGroup || group.groupMembersJson.isBlank()) return emptyList()
+        return runCatching {
+            val obj = JSONObject(group.groupMembersJson)
+            val arr = obj.optJSONArray("hexes") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim().lowercase()
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun extractGroupMemberPeerIds(group: PeerEntity): List<String> {
+        if (!group.isGroup || group.groupMembersJson.isBlank()) return emptyList()
+        return runCatching {
+            val obj = JSONObject(group.groupMembersJson)
+            val arr = obj.optJSONArray("peerIds") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun approvePeer(peerId: String) {
+        peerDao.setPeerApproved(peerId, true)
+    }
+
+    suspend fun setPeerAllowPhotos(peerId: String, allowPhotos: Boolean) {
+        peerDao.setPeerAllowPhotos(peerId, allowPhotos)
+    }
+
+    suspend fun blockPeer(peerId: String) {
+        peerDao.setPeerBlocked(peerId, true)
+        peerDao.setPeerAllowPhotos(peerId, false)
+    }
+
+    suspend fun unblockPeer(peerId: String) {
+        peerDao.setPeerBlocked(peerId, false)
+        peerDao.setPeerApproved(peerId, true)
+    }
+
+    suspend fun setPeerAllowGroupAutoAdd(peerId: String, allow: Boolean) {
+        peerDao.setPeerAllowGroupAutoAdd(peerId, allow)
+    }
+
+    suspend fun updatePeerNickname(peerId: String, rawNickname: String): PeerEntity? {
+        val existing = peerDao.getPeerById(peerId) ?: return null
+        val cleaned = rawNickname.trim().take(28)
+        val finalName = if (cleaned.isNotBlank()) {
+            cleaned
+        } else {
+            existing.handle.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: existing.nostrPubHex?.let { NostrCrypto.hexToNpub(it).take(14) + "…" }
+                ?: "Ami"
+        }
+        val isCustom = cleaned.isNotBlank()
+        peerDao.updatePeerDisplayName(peerId, finalName, isCustom)
+        return existing.copy(displayName = finalName, hasCustomNickname = isCustom)
+    }
+
+    suspend fun updatePeerActivity(peerId: String, type: String, detail: String, updatedAt: Long) {
+        peerDao.updatePeerActivity(peerId, type, detail, updatedAt)
+    }
+
+    suspend fun updatePeerPresence(
+        peerId: String,
+        isOnline: Boolean,
+        type: String,
+        detail: String,
+        updatedAt: Long,
+        seenAt: Long
+    ) {
+        peerDao.updatePeerActivity(peerId, type, detail, updatedAt)
+        peerDao.updatePeerOnlineStatus(peerId, isOnline, seenAt)
+    }
+
+    suspend fun markStalePeersOffline(staleBeforeMillis: Long) {
+        peerDao.markStalePeersOffline(staleBeforeMillis)
+    }
+
+    suspend fun updatePeerLocation(
+        peerId: String,
+        lat: Double?,
+        lon: Double?,
+        label: String,
+        updatedAt: Long
+    ) {
+        peerDao.updatePeerLocation(peerId, lat, lon, label, updatedAt)
+    }
+
+    suspend fun updatePeerEndpoint(
+        peerId: String,
+        host: String,
+        port: Int,
+        isOnline: Boolean
+    ) {
+        peerDao.updateEndpoint(
+            peerId = peerId,
+            host = host,
+            port = port,
+            isOnline = isOnline,
+            seenAt = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun markAllPeersOffline() {
+        peerDao.markAllOffline()
+    }
+
+    suspend fun clearUnread(peerId: String): Long? {
+        peerDao.clearUnread(peerId)
+        val updatedCount = chatDao.markIncomingMessagesRead(peerId)
+        return if (updatedCount > 0) chatDao.getLatestIncomingTimestamp(peerId) else null
+    }
+
+    suspend fun markOutgoingMessagesRead(peerId: String, upToTs: Long) {
+        if (upToTs > 0L) {
+            chatDao.markOutgoingMessagesReadUpTo(peerId, upToTs)
+        }
+    }
+
+    suspend fun removePeer(peerId: String) {
+        outboxDao.deletePacketsForPeer(peerId)
+        chatDao.deleteConversation(peerId)
+        feedDao.deletePostsByAuthor(peerId)
+        peerDao.deletePeer(peerId)
+    }
+
+    suspend fun saveMediaBytes(bytes: ByteArray, prefix: String = "img"): String =
+        withContext(Dispatchers.IO) {
+            val file = File(mediaDir, "${prefix}_${UUID.randomUUID()}.jpg")
+            file.writeBytes(bytes)
+            file.absolutePath
+        }
+
+    suspend fun prepareCompactReplyThumbnail(imagePath: String?): ByteArray? =
+        withContext(Dispatchers.IO) {
+            val path = imagePath?.takeIf { it.isNotBlank() } ?: return@withContext null
+            val file = File(path)
+            if (!file.exists()) return@withContext null
+            runCatching {
+                val raw = BitmapFactory.decodeFile(path) ?: return@runCatching null
+                val maxDim = 160
+                val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).coerceAtLeast(1).toFloat()
+                val scaled = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        raw,
+                        (raw.width * scale).toInt().coerceAtLeast(1),
+                        (raw.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else raw
+                var quality = 68
+                var outBytes: ByteArray
+                do {
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                    outBytes = out.toByteArray()
+                    quality -= 14
+                } while (outBytes.size > 12_000 && quality >= 24)
+                if (scaled != raw) scaled.recycle()
+                raw.recycle()
+                outBytes
+            }.getOrNull()
+        }
+
+    suspend fun downloadUrlToMediaFile(url: String?): String? =
+        withContext(Dispatchers.IO) {
+            val cleanUrl = url?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                ?: return@withContext null
+            runCatching {
+                val conn = (java.net.URL(cleanUrl).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 7000
+                    setRequestProperty("User-Agent", "NexoApp/1.0")
+                }
+                val bytes = conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+                if (bytes.isNotEmpty()) {
+                    val sanitized = stripImageMetadata(bytes)
+                    saveMediaBytes(sanitized, "reply")
+                } else null
+            }.getOrNull()
+        }
+
+    fun stripImageMetadata(jpegBytes: ByteArray): ByteArray {
+        return runCatching {
+            val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return jpegBytes
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            bmp.recycle()
+            out.toByteArray()
+        }.getOrDefault(jpegBytes)
+    }
+
+    suspend fun getMessageById(messageId: String): ChatMessageEntity? =
+        chatDao.getMessageById(messageId)
+
+    suspend fun editChatMessage(messageId: String, newText: String) {
+        val cleaned = newText.trim()
+        if (cleaned.isEmpty()) return
+        chatDao.editMessage(messageId, cleaned)
+    }
+
+    suspend fun softDeleteChatMessage(messageId: String) {
+        chatDao.softDeleteMessage(messageId)
+    }
+
+    suspend fun setMessageContentHidden(messageId: String, hidden: Boolean) {
+        chatDao.setMessageHidden(messageId, hidden)
+    }
+
+    suspend fun setAllMessagesHiddenForPeer(peerId: String, hidden: Boolean) {
+        chatDao.setAllMessagesHiddenForPeer(peerId, hidden)
+    }
+
+    suspend fun pruneExpiredMessages(): Int = withContext(Dispatchers.IO) {
+        val me = getOrCreateIdentity()
+        val hours = me.autoDeleteHours
+        if (hours <= 0) return@withContext 0
+        val cutoffMillis = System.currentTimeMillis() - (hours.toLong() * 3_600_000L)
+        val expired = chatDao.getMessagesOlderThan(cutoffMillis)
+        if (expired.isEmpty()) return@withContext 0
+        for (msg in expired) {
+            msg.imagePath?.let { path ->
+                runCatching { File(path).takeIf { it.exists() }?.delete() }
+            }
+        }
+        chatDao.deleteMessagesOlderThan(cutoffMillis)
+    }
+
+    suspend fun toggleReaction(messageId: String, emoji: String, actorId: String): String? {
+        val msg = chatDao.getMessageById(messageId) ?: return null
+        val obj = runCatching { JSONObject(msg.reactionsJson) }.getOrElse { JSONObject() }
+        val arr = obj.optJSONArray(emoji) ?: JSONArray()
+        val list = mutableListOf<String>()
+        var found = false
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i)
+            if (v == actorId) found = true else if (v.isNotBlank()) list.add(v)
+        }
+        if (!found) list.add(actorId)
+        if (list.isEmpty()) {
+            obj.remove(emoji)
+        } else {
+            obj.put(emoji, JSONArray(list))
+        }
+        val updatedJson = obj.toString()
+        chatDao.updateReactions(messageId, updatedJson)
+        return updatedJson
+    }
+
+    suspend fun applyRemoteReaction(messageId: String, emoji: String, actorId: String, add: Boolean? = null) {
+        val msg = chatDao.getMessageById(messageId) ?: return
+        val obj = runCatching { JSONObject(msg.reactionsJson) }.getOrElse { JSONObject() }
+        val arr = obj.optJSONArray(emoji) ?: JSONArray()
+        val list = mutableListOf<String>()
+        var found = false
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i)
+            if (v == actorId) found = true else if (v.isNotBlank()) list.add(v)
+        }
+        val shouldHave = add ?: !found
+        if (shouldHave) list.add(actorId)
+        if (list.isEmpty()) obj.remove(emoji) else obj.put(emoji, JSONArray(list))
+        chatDao.updateReactions(messageId, obj.toString())
+    }
+
+    /**
+     * Updates daily flame streak for [peerId] upon message/photo activity.
+     */
+    suspend fun updateStreakForActivity(peerId: String, isFromMe: Boolean, timestampMillis: Long) {
+        val peer = peerDao.getPeerById(peerId) ?: return
+        val day = epochDayLocal(timestampMillis)
+        val myDay = if (isFromMe) maxOf(peer.lastMySnapDay, day) else peer.lastMySnapDay
+        val theirDay = if (!isFromMe) maxOf(peer.lastPeerSnapDay, day) else peer.lastPeerSnapDay
+
+        var streak = peer.streakCount
+        var updatedDay = peer.streakUpdatedDay
+
+        if (peer.streakUpdatedDay > 0L && day - peer.streakUpdatedDay > 1L) {
+            // Streak expired because a full calendar day passed without mutual exchange
+            streak = 0
+        }
+
+        if (myDay == day && theirDay == day && updatedDay < day) {
+            streak = if (updatedDay == day - 1L && streak > 0) streak + 1 else maxOf(1, streak)
+            updatedDay = day
+        }
+
+        if (streak != peer.streakCount ||
+            myDay != peer.lastMySnapDay ||
+            theirDay != peer.lastPeerSnapDay ||
+            updatedDay != peer.streakUpdatedDay
+        ) {
+            peerDao.updatePeerStreak(peerId, streak, myDay, theirDay, updatedDay)
+        }
+    }
+
+    suspend fun createOutgoingChatMessage(
+        peer: PeerEntity,
+        text: String,
+        imageBytes: ByteArray? = null,
+        replyToId: String? = null,
+        replyPreview: String? = null,
+        replyImagePath: String? = null
+    ): Pair<ChatMessageEntity, OutboxPacketEntity> {
+        val me = getOrCreateIdentity()
+        val messageId = UUID.randomUUID().toString()
+        val timestamp = System.currentTimeMillis()
+        val sanitizedBytes = imageBytes?.let { stripImageMetadata(it) }
+        val savedPath = sanitizedBytes?.let { saveMediaBytes(it, "chat") }
+        val replyThumbBytes = prepareCompactReplyThumbnail(replyImagePath)
+
+        val message = ChatMessageEntity(
+            id = messageId,
+            peerId = peer.peerId,
+            senderId = me.peerId,
+            senderName = me.displayName,
+            text = text,
+            imagePath = savedPath,
+            timestamp = timestamp,
+            isFromMe = true,
+            deliveryStatus = DeliveryStatus.QUEUED,
+            isEncrypted = true,
+            replyToId = replyToId,
+            replyPreview = replyPreview,
+            replyImagePath = replyImagePath
+        )
+        val rowId = chatDao.insertMessage(message)
+        if (rowId != -1L) {
+            updateStreakForActivity(peer.peerId, isFromMe = true, timestampMillis = timestamp)
+            if (imageBytes != null) {
+                identityStore.recordScoreEvent(photosSentDelta = 1)
+            } else {
+                identityStore.recordScoreEvent(messagesSentDelta = 1)
+            }
+        }
+
+        val innerJson = JSONObject().apply {
+            put("id", messageId)
+            put("text", text)
+            put("timestamp", timestamp)
+            put("senderName", me.displayName)
+            if (replyToId != null) put("replyToId", replyToId)
+            if (replyPreview != null) put("replyPreview", replyPreview)
+            if (replyThumbBytes != null) {
+                put("replyImg", Base64.encodeToString(replyThumbBytes, Base64.NO_WRAP))
+            }
+            if (sanitizedBytes != null) {
+                put("imageBase64", Base64.encodeToString(sanitizedBytes, Base64.NO_WRAP))
+            }
+        }.toString()
+
+        val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
+        val encrypted = CryptoManager.encrypt(
+            sharedKey = sharedKey,
+            plaintext = innerJson.toByteArray(StandardCharsets.UTF_8),
+            aad = "${me.peerId}->${peer.peerId}:$messageId"
+        )
+
+        val packet = OutboxPacketEntity(
+            packetId = messageId,
+            targetPeerId = peer.peerId,
+            packetKind = PacketKind.CHAT,
+            relatedEntityId = messageId,
+            ivBase64 = encrypted.ivBase64,
+            cipherBase64 = encrypted.cipherBase64,
+            createdAt = timestamp,
+            delivered = false
+        )
+        outboxDao.insertPacket(packet)
+        return message to packet
+    }
+
+    suspend fun saveOutgoingServerChat(
+        peer: PeerEntity,
+        messageId: String,
+        text: String,
+        imageBytes: ByteArray?,
+        timestampMillis: Long,
+        delivered: Boolean,
+        replyToId: String? = null,
+        replyPreview: String? = null,
+        replyImagePath: String? = null
+    ) {
+        val me = getOrCreateIdentity()
+        val savedPath = imageBytes?.let { saveMediaBytes(it, "chat_srv") }
+        val rowId = chatDao.insertMessage(
+            ChatMessageEntity(
+                id = messageId,
+                peerId = peer.peerId,
+                senderId = me.nostrPublicKeyHex,
+                senderName = me.displayName,
+                text = text,
+                imagePath = savedPath,
+                timestamp = timestampMillis,
+                isFromMe = true,
+                deliveryStatus = if (delivered) DeliveryStatus.DELIVERED else DeliveryStatus.QUEUED,
+                isEncrypted = true,
+                replyToId = replyToId,
+                replyPreview = replyPreview,
+                replyImagePath = replyImagePath
+            )
+        )
+        if (rowId != -1L) {
+            updateStreakForActivity(peer.peerId, isFromMe = true, timestampMillis = timestampMillis)
+            if (imageBytes != null) {
+                identityStore.recordScoreEvent(photosSentDelta = 1)
+            } else {
+                identityStore.recordScoreEvent(messagesSentDelta = 1)
+            }
+        }
+    }
+
+    suspend fun saveIncomingServerChat(
+        eventId: String,
+        senderPubHex: String,
+        text: String,
+        imageBytes: ByteArray?,
+        timestampMillis: Long,
+        targetPeerOverride: PeerEntity? = null,
+        senderNameOverride: String? = null,
+        replyToId: String? = null,
+        replyPreview: String? = null,
+        replyImagePath: String? = null
+    ): Boolean {
+        val peer = targetPeerOverride ?: peerDao.getPeerByNostrPubHex(senderPubHex.lowercase())
+        if (peer == null || !peer.isApproved || peer.isBlocked) {
+            return false
+        }
+        val senderPeer = peerDao.getPeerByNostrPubHex(senderPubHex.lowercase())
+        if (senderPeer?.isBlocked == true) {
+            return false
+        }
+        val finalSenderName = senderNameOverride?.takeIf { it.isNotBlank() }
+            ?: senderPeer?.displayName
+            ?: peer.displayName
+        val savedPath = imageBytes?.let { saveMediaBytes(it, "chat_in") }
+        val insertedRowId = chatDao.insertMessage(
+            ChatMessageEntity(
+                id = eventId,
+                peerId = peer.peerId,
+                senderId = senderPubHex,
+                senderName = finalSenderName,
+                text = text,
+                imagePath = savedPath,
+                timestamp = timestampMillis,
+                isFromMe = false,
+                deliveryStatus = DeliveryStatus.DELIVERED,
+                isEncrypted = true,
+                replyToId = replyToId,
+                replyPreview = replyPreview,
+                replyImagePath = replyImagePath
+            )
+        )
+        if (insertedRowId != -1L) {
+            peerDao.incrementUnread(peer.peerId)
+            updateStreakForActivity(peer.peerId, isFromMe = false, timestampMillis = timestampMillis)
+            if (imageBytes != null) {
+                identityStore.recordScoreEvent(photosReceivedDelta = 1)
+            } else {
+                identityStore.recordScoreEvent(messagesReceivedDelta = 1)
+            }
+            val me = getOrCreateIdentity()
+            val notifAllowed = me.notificationsEnabled &&
+                (if (peer.isGroup) me.notifyGroupChats else me.notifyDirectChats)
+            if (notifAllowed && activeChatPeerId != peer.peerId) {
+                NexoNotificationHelper.notifyNewMessage(
+                    context = context,
+                    peerId = peer.peerId,
+                    senderName = if (peer.isGroup) "${peer.displayName} • $finalSenderName" else peer.displayName,
+                    preview = text,
+                    hasPhoto = imageBytes != null
+                )
+            }
+            return true
+        }
+        return false
+    }
+
+    suspend fun saveSyncedOutgoingServerChat(
+        eventId: String,
+        recipientPubHex: String,
+        text: String,
+        imageBytes: ByteArray?,
+        timestampMillis: Long,
+        targetPeerOverride: PeerEntity? = null,
+        replyToId: String? = null,
+        replyPreview: String? = null,
+        replyImagePath: String? = null
+    ): Boolean {
+        val peer = targetPeerOverride ?: peerDao.getPeerByNostrPubHex(recipientPubHex.lowercase())
+        if (peer == null || !peer.isApproved) {
+            return false
+        }
+        val me = getOrCreateIdentity()
+        val savedPath = imageBytes?.let { saveMediaBytes(it, "chat_out") }
+        val insertedRowId = chatDao.insertMessage(
+            ChatMessageEntity(
+                id = eventId,
+                peerId = peer.peerId,
+                senderId = me.nostrPublicKeyHex,
+                senderName = me.displayName,
+                text = text,
+                imagePath = savedPath,
+                timestamp = timestampMillis,
+                isFromMe = true,
+                deliveryStatus = DeliveryStatus.DELIVERED,
+                isEncrypted = true,
+                replyToId = replyToId,
+                replyPreview = replyPreview,
+                replyImagePath = replyImagePath
+            )
+        )
+        if (insertedRowId != -1L) {
+            updateStreakForActivity(peer.peerId, isFromMe = true, timestampMillis = timestampMillis)
+        }
+        return insertedRowId != -1L
+    }
+
+    suspend fun saveIncomingServerPost(
+        postId: String,
+        senderPubHex: String,
+        authorName: String,
+        caption: String,
+        filterName: String?,
+        imageBytes: ByteArray?,
+        serverUrl: String,
+        timestampMillis: Long,
+        audiencePeerId: String? = null,
+        audienceLabel: String = ""
+    ): Boolean {
+        val peer = peerDao.getPeerByNostrPubHex(senderPubHex.lowercase())
+        val me = getOrCreateIdentity()
+        val isMine = senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+        if (!isMine && (peer == null || !peer.isApproved || peer.isBlocked)) {
+            return false
+        }
+        val existing = feedDao.getPostById(postId)
+        if (existing != null) return false
+
+        val savedPath = imageBytes?.let { saveMediaBytes(it, "post_srv") }
+        val finalAuthorName = if (isMine) me.displayName else authorName.ifBlank { peer!!.displayName }
+        val rowId = feedDao.insertPost(
+            FeedPostEntity(
+                id = postId,
+                authorId = if (isMine) me.peerId else peer!!.peerId,
+                authorName = finalAuthorName,
+                caption = caption,
+                imagePath = savedPath,
+                filterName = filterName,
+                timestamp = timestampMillis,
+                sourceType = PostSourceType.NOSTR,
+                serverUrl = serverUrl,
+                remoteId = postId,
+                authorNostrPubHex = senderPubHex.lowercase(),
+                audiencePeerId = audiencePeerId,
+                audienceLabel = audienceLabel
+            )
+        )
+        if (!isMine && rowId != -1L) {
+            if (imageBytes != null) {
+                identityStore.recordScoreEvent(photosReceivedDelta = 1)
+                peer?.let { updateStreakForActivity(it.peerId, isFromMe = false, timestampMillis = timestampMillis) }
+            } else {
+                identityStore.recordScoreEvent(messagesReceivedDelta = 1)
+            }
+            if (me.notificationsEnabled && me.notifyFriendPhotos) {
+                NexoNotificationHelper.notifyNewFriendPhoto(
+                    context = context,
+                    postId = postId,
+                    authorName = finalAuthorName,
+                    caption = caption,
+                    hasPhoto = imageBytes != null
+                )
+            }
+        }
+        return rowId != -1L
+    }
+
+    suspend fun createLocalOrP2pFeedPost(
+        caption: String,
+        imageBytes: ByteArray? = null,
+        filterName: String? = null,
+        sourceType: String = PostSourceType.P2P,
+        serverUrl: String = "",
+        targetAudiencePeer: PeerEntity? = null
+    ): Pair<FeedPostEntity, List<OutboxPacketEntity>> {
+        val me = getOrCreateIdentity()
+        val postId = UUID.randomUUID().toString()
+        val timestamp = System.currentTimeMillis()
+        val sanitizedBytes = imageBytes?.let { stripImageMetadata(it) }
+        val savedPath = sanitizedBytes?.let { saveMediaBytes(it, "post") }
+        val audienceLabel = if (targetAudiencePeer != null) {
+            if (targetAudiencePeer.isGroup) {
+                "Uniquement : groupe ${targetAudiencePeer.displayName}"
+            } else {
+                "Uniquement : ${targetAudiencePeer.displayName}"
+            }
+        } else {
+            ""
+        }
+
+        val post = FeedPostEntity(
+            id = postId,
+            authorId = me.peerId,
+            authorName = me.displayName,
+            caption = caption,
+            imagePath = savedPath,
+            filterName = filterName,
+            timestamp = timestamp,
+            sourceType = sourceType,
+            serverUrl = serverUrl,
+            authorNostrPubHex = me.nostrPublicKeyHex,
+            audiencePeerId = targetAudiencePeer?.peerId,
+            audienceLabel = audienceLabel
+        )
+        val rowId = feedDao.insertPost(post)
+        if (rowId != -1L) {
+            if (imageBytes != null) {
+                identityStore.recordScoreEvent(photosSentDelta = 1)
+            } else {
+                identityStore.recordScoreEvent(messagesSentDelta = 1)
+            }
+        }
+
+        val innerJson = buildPostPayloadJson(post, imageBytes)
+        val peers = when {
+            targetAudiencePeer == null -> peerDao.getAllP2pPeersForPhotosOnce()
+            !targetAudiencePeer.isGroup &&
+                targetAudiencePeer.protocol == PeerProtocol.P2P &&
+                targetAudiencePeer.isApproved &&
+                !targetAudiencePeer.isBlocked &&
+                targetAudiencePeer.publicKeyBase64.isNotBlank() -> listOf(targetAudiencePeer)
+            else -> emptyList()
+        }
+        val packets = peers.map { peer ->
+            val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
+            val packetId = "$postId:${peer.peerId}"
+            val encrypted = CryptoManager.encrypt(
+                sharedKey = sharedKey,
+                plaintext = innerJson.toByteArray(StandardCharsets.UTF_8),
+                aad = "${me.peerId}->${peer.peerId}:$packetId"
+            )
+            OutboxPacketEntity(
+                packetId = packetId,
+                targetPeerId = peer.peerId,
+                packetKind = PacketKind.POST,
+                relatedEntityId = postId,
+                ivBase64 = encrypted.ivBase64,
+                cipherBase64 = encrypted.cipherBase64,
+                createdAt = timestamp,
+                delivered = false
+            ).also { outboxDao.insertPacket(it) }
+        }
+        return post to packets
+    }
+
+    suspend fun encryptPostForPeer(post: FeedPostEntity, peer: PeerEntity): OutboxPacketEntity {
+        val me = getOrCreateIdentity()
+        val imageBytes = post.imagePath?.let { path ->
+            val f = File(path)
+            if (f.exists()) f.readBytes() else null
+        }
+        val innerJson = buildPostPayloadJson(post, imageBytes)
+        val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
+        val packetId = "${post.id}:${peer.peerId}"
+        val encrypted = CryptoManager.encrypt(
+            sharedKey = sharedKey,
+            plaintext = innerJson.toByteArray(StandardCharsets.UTF_8),
+            aad = "${me.peerId}->${peer.peerId}:$packetId"
+        )
+        return OutboxPacketEntity(
+            packetId = packetId,
+            targetPeerId = peer.peerId,
+            packetKind = PacketKind.POST,
+            relatedEntityId = post.id,
+            ivBase64 = encrypted.ivBase64,
+            cipherBase64 = encrypted.cipherBase64,
+            createdAt = post.timestamp,
+            delivered = false
+        )
+    }
+
+    private fun buildPostPayloadJson(post: FeedPostEntity, imageBytes: ByteArray?): String {
+        return JSONObject().apply {
+            put("id", post.id)
+            put("authorName", post.authorName)
+            put("caption", post.caption)
+            put("filterName", post.filterName ?: "")
+            put("timestamp", post.timestamp)
+            if (!post.audiencePeerId.isNullOrBlank()) {
+                put("exclusive", true)
+            }
+            if (post.isEdited) {
+                put("isEdited", true)
+            }
+            if (imageBytes != null) {
+                put("imageBase64", Base64.encodeToString(imageBytes, Base64.NO_WRAP))
+            }
+        }.toString()
+    }
+
+    suspend fun receiveEncryptedPacket(
+        senderId: String,
+        packetId: String,
+        packetKind: String,
+        ivBase64: String,
+        cipherBase64: String,
+        markUnread: Boolean = true
+    ): Boolean {
+        val me = getOrCreateIdentity()
+        val peer = peerDao.getPeerById(senderId) ?: return false
+        if (!peer.isApproved || peer.isBlocked) return false
+
+        return try {
+            val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
+            val plaintext = CryptoManager.decrypt(
+                sharedKey = sharedKey,
+                ivBase64 = ivBase64,
+                cipherBase64 = cipherBase64,
+                aad = "$senderId->${me.peerId}:$packetId"
+            )
+            val json = JSONObject(String(plaintext, StandardCharsets.UTF_8))
+            when (packetKind) {
+                PacketKind.CHAT -> {
+                    when (json.optString("ctrl")) {
+                        "edit" -> {
+                            editChatMessage(json.getString("targetId"), json.getString("newText"))
+                            return true
+                        }
+                        "edit_post" -> {
+                            val targetId = json.optString("targetId", "")
+                            val newCaption = json.optString("newCaption", "")
+                            if (targetId.isNotBlank()) {
+                                val existing = feedDao.getPostById(targetId)
+                                if (existing != null && existing.authorId == senderId) {
+                                    editFeedPost(targetId, newCaption)
+                                }
+                            }
+                            return true
+                        }
+                        "delete" -> {
+                            softDeleteChatMessage(json.getString("targetId"))
+                            return true
+                        }
+                        "delete_post" -> {
+                            val targetId = json.optString("targetId", "")
+                            if (targetId.isNotBlank()) {
+                                val existing = feedDao.getPostById(targetId)
+                                if (existing != null && existing.authorId == senderId) {
+                                    deletePost(targetId)
+                                }
+                            }
+                            return true
+                        }
+                        "react" -> {
+                            applyRemoteReaction(
+                                messageId = json.getString("targetId"),
+                                emoji = json.getString("emoji"),
+                                actorId = senderId
+                            )
+                            return true
+                        }
+                        "presence" -> {
+                            val actType = json.optString("activityType", "")
+                            val ts = json.optLong("ts", System.currentTimeMillis())
+                            val isPlayingMedia = fr.galaxie.quarrel.data.local.ActivityType.isMediaActivity(actType)
+                            val reportedOnline = json.optBoolean("online", actType.isNotBlank())
+                            val fresh = (System.currentTimeMillis() - ts) < 120_000L
+                            updatePeerPresence(
+                                peerId = senderId,
+                                isOnline = (reportedOnline || isPlayingMedia) && fresh,
+                                type = actType,
+                                detail = json.optString("activityDetail", ""),
+                                updatedAt = ts,
+                                seenAt = ts
+                            )
+                            return true
+                        }
+                        "location" -> {
+                            val hasCoords = json.has("lat") && json.has("lon") && !json.isNull("lat")
+                            updatePeerLocation(
+                                peerId = senderId,
+                                lat = if (hasCoords) json.optDouble("lat") else null,
+                                lon = if (hasCoords) json.optDouble("lon") else null,
+                                label = json.optString("label", ""),
+                                updatedAt = json.optLong("ts", System.currentTimeMillis())
+                            )
+                            return true
+                        }
+                        "read" -> {
+                            val upToTs = json.optLong("upToTs", 0L)
+                            markOutgoingMessagesRead(senderId, upToTs)
+                            return true
+                        }
+                    }
+
+                    val msgId = json.getString("id")
+                    val text = json.optString("text", "")
+                    val timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    val imgBase64 = json.optString("imageBase64", "")
+                    val replyToId = json.optString("replyToId", "").ifBlank { null }
+                    val replyPreview = json.optString("replyPreview", "").ifBlank { null }
+                    val replyImgB64 = json.optString("replyImg", "")
+                    val savedPath = if (imgBase64.isNotBlank()) {
+                        saveMediaBytes(Base64.decode(imgBase64, Base64.DEFAULT), "chat")
+                    } else null
+                    val savedReplyImgPath = if (replyImgB64.isNotBlank()) {
+                        runCatching { Base64.decode(replyImgB64, Base64.DEFAULT) }.getOrNull()
+                            ?.let { saveMediaBytes(it, "reply") }
+                    } else null
+                    val rowId = chatDao.insertMessage(
+                        ChatMessageEntity(
+                            id = msgId,
+                            peerId = senderId,
+                            senderId = senderId,
+                            senderName = peer.displayName,
+                            text = text,
+                            imagePath = savedPath,
+                            timestamp = timestamp,
+                            isFromMe = false,
+                            deliveryStatus = DeliveryStatus.DELIVERED,
+                            isEncrypted = true,
+                            replyToId = replyToId,
+                            replyPreview = replyPreview,
+                            replyImagePath = savedReplyImgPath
+                        )
+                    )
+                    if (rowId != -1L) {
+                        updateStreakForActivity(senderId, isFromMe = false, timestampMillis = timestamp)
+                        if (savedPath != null) {
+                            identityStore.recordScoreEvent(photosReceivedDelta = 1)
+                        } else {
+                            identityStore.recordScoreEvent(messagesReceivedDelta = 1)
+                        }
+                        if (markUnread) {
+                            peerDao.incrementUnread(senderId)
+                            if (me.notificationsEnabled && me.notifyDirectChats && activeChatPeerId != senderId) {
+                                NexoNotificationHelper.notifyNewMessage(
+                                    context = context,
+                                    peerId = senderId,
+                                    senderName = peer.displayName,
+                                    preview = text,
+                                    hasPhoto = savedPath != null
+                                )
+                            }
+                        }
+                    }
+                    true
+                }
+
+                PacketKind.POST -> {
+                    val postId = json.getString("id")
+                    val authorName = json.optString("authorName", peer.displayName)
+                    val caption = json.optString("caption", "")
+                    val filterName = json.optString("filterName", "").ifBlank { null }
+                    val timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    val isEdited = json.optBoolean("isEdited", false)
+                    val isExclusive = json.optBoolean("exclusive", false)
+                    val imgBase64 = json.optString("imageBase64", "")
+                    val savedPath = if (imgBase64.isNotBlank()) {
+                        saveMediaBytes(Base64.decode(imgBase64, Base64.DEFAULT), "post")
+                    } else null
+
+                    val rowId = feedDao.insertPost(
+                        FeedPostEntity(
+                            id = postId,
+                            authorId = senderId,
+                            authorName = authorName,
+                            caption = caption,
+                            imagePath = savedPath,
+                            filterName = filterName,
+                            timestamp = timestamp,
+                            sourceType = PostSourceType.P2P,
+                            isEdited = isEdited,
+                            audiencePeerId = if (isExclusive) senderId else null,
+                            audienceLabel = if (isExclusive) "Uniquement pour toi" else ""
+                        )
+                    )
+                    if (rowId != -1L) {
+                        if (savedPath != null) {
+                            identityStore.recordScoreEvent(photosReceivedDelta = 1)
+                            updateStreakForActivity(senderId, isFromMe = false, timestampMillis = timestamp)
+                        } else {
+                            identityStore.recordScoreEvent(messagesReceivedDelta = 1)
+                        }
+                        if (me.notificationsEnabled && me.notifyFriendPhotos) {
+                            NexoNotificationHelper.notifyNewFriendPhoto(
+                                context = context,
+                                postId = postId,
+                                authorName = authorName,
+                                caption = caption,
+                                hasPhoto = savedPath != null
+                            )
+                        }
+                    }
+                    peerDao.updateFeedSyncAt(senderId, maxOf(peer.lastFeedSyncAt, timestamp))
+                    true
+                }
+
+                else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun upsertFederatedPosts(posts: List<FeedPostEntity>) {
+        if (posts.isEmpty()) return
+        for (incoming in posts) {
+            val existing = feedDao.getPostById(incoming.id)
+            if (existing == null) {
+                feedDao.insertPost(incoming)
+            } else {
+                feedDao.upsertPosts(
+                    listOf(
+                        incoming.copy(
+                            isLikedByMe = existing.isLikedByMe || incoming.isLikedByMe,
+                            likesCount = maxOf(existing.likesCount, incoming.likesCount),
+                            imagePath = existing.imagePath ?: incoming.imagePath,
+                            isEdited = existing.isEdited || incoming.isEdited
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    suspend fun getPendingPacketsForPeer(peerId: String): List<OutboxPacketEntity> =
+        outboxDao.getPendingPacketsForPeer(peerId)
+
+    suspend fun getMyPostsMissingForPeer(
+        peer: PeerEntity,
+        sinceTimestamp: Long,
+        knownPostIds: Set<String>
+    ): List<OutboxPacketEntity> {
+        if (!peer.allowPhotos || peer.isGroup || peer.isBlocked) return emptyList()
+        val me = getOrCreateIdentity()
+        val myPosts = if (sinceTimestamp <= 0L) {
+            feedDao.getAllMyPosts(me.peerId)
+        } else {
+            feedDao.getMyPostsSince(me.peerId, sinceTimestamp)
+        }
+        return myPosts
+            .filter { it.id !in knownPostIds && (it.audiencePeerId == null || it.audiencePeerId == peer.peerId) }
+            .map { encryptPostForPeer(it, peer) }
+    }
+
+    suspend fun getKnownPostIdsForAuthor(authorId: String): List<String> =
+        feedDao.getKnownPostIdsForAuthor(authorId)
+
+    suspend fun markPacketsAcked(packetIds: List<String>) {
+        for (packetId in packetIds) {
+            val packet = outboxDao.getPacketById(packetId)
+            outboxDao.markPacketDelivered(packetId)
+            if (packet != null && packet.packetKind == PacketKind.CHAT) {
+                chatDao.updateDeliveryStatus(packet.relatedEntityId, DeliveryStatus.DELIVERED)
+            }
+        }
+    }
+
+    suspend fun toggleLike(postId: String): FeedPostEntity? {
+        val post = feedDao.getPostById(postId) ?: return null
+        val newLiked = !post.isLikedByMe
+        val newCount = if (newLiked) post.likesCount + 1 else (post.likesCount - 1).coerceAtLeast(0)
+        feedDao.updateLike(postId, newLiked, newCount)
+        return post.copy(isLikedByMe = newLiked, likesCount = newCount)
+    }
+
+    suspend fun getPostById(postId: String): FeedPostEntity? =
+        feedDao.getPostById(postId)
+
+    suspend fun editFeedPost(postId: String, newCaption: String): FeedPostEntity? {
+        val existing = feedDao.getPostById(postId) ?: return null
+        val cleaned = newCaption.trim()
+        val hasImage = !existing.imagePath.isNullOrBlank() || !existing.remoteImageUrl.isNullOrBlank()
+        if (cleaned.isEmpty() && !hasImage) return null
+        feedDao.editPost(postId, cleaned)
+        return existing.copy(caption = cleaned, isEdited = true)
+    }
+
+    suspend fun deletePost(postId: String) {
+        feedDao.deletePostById(postId)
+    }
+
+    // --- Private Federated Servers (Nostr Private Relays / Mastodon Private Instances) ---
+    suspend fun getAllServersOnce(): List<ServerEntity> = serverDao.getAllServersOnce()
+
+    suspend fun getEnabledServersOnce(): List<ServerEntity> = serverDao.getEnabledServersOnce()
+
+    suspend fun getServerById(id: String): ServerEntity? = serverDao.getServerById(id)
+
+    suspend fun getServerByUrl(url: String): ServerEntity? = serverDao.getServerByUrl(url)
+
+    suspend fun upsertServer(server: ServerEntity) = serverDao.upsertServer(server)
+
+    suspend fun setServerEnabled(id: String, enabled: Boolean) = serverDao.setServerEnabled(id, enabled)
+
+    suspend fun updateServerStatus(id: String, status: String, lastError: String? = null) {
+        serverDao.updateServerStatus(id, status, lastError, System.currentTimeMillis())
+    }
+
+    suspend fun updateServerAuth(
+        id: String,
+        token: String?,
+        handle: String?,
+        clientId: String?,
+        clientSecret: String?
+    ) {
+        serverDao.updateServerAuth(id, token, handle, clientId, clientSecret)
+    }
+
+    suspend fun ensureDefaultFreeEncryptedServersSeeded() {
+        if (identityStore.hasSeededDefaultServers()) return
+        val existing = serverDao.getAllServersOnce()
+        if (existing.isEmpty()) {
+            val now = System.currentTimeMillis()
+            val defaults = listOf(
+                ServerEntity(
+                    id = "default_nos_lol",
+                    type = ServerType.NOSTR,
+                    url = "wss://nos.lol",
+                    name = "nos.lol (Gratuit • E2EE)",
+                    description = "Serveur gratuit sans compte. Stocke uniquement vos photos et conversations chiffrées.",
+                    enabled = true,
+                    status = ServerStatus.IDLE,
+                    addedAt = now
+                ),
+                ServerEntity(
+                    id = "default_damus_io",
+                    type = ServerType.NOSTR,
+                    url = "wss://relay.damus.io",
+                    name = "relay.damus.io (Gratuit • E2EE)",
+                    description = "Serveur relais gratuit redondant pour conserver vos conversations et images chiffrées.",
+                    enabled = true,
+                    status = ServerStatus.IDLE,
+                    addedAt = now + 1
+                )
+            )
+            defaults.forEach { serverDao.upsertServer(it) }
+        }
+        identityStore.markDefaultServersSeeded()
+    }
+
+    suspend fun deleteServer(server: ServerEntity) {
+        feedDao.deletePostsByServer(server.url)
+        serverDao.deleteServer(server.id)
+    }
+
+    /**
+     * Serializes account profile, settings, friends (including nicknames, block state, permissions),
+     * and groups into a compact JSON vault for NIP-44 encrypted cross-device backup/restore.
+     */
+    suspend fun buildEncryptedVaultPayloadJson(): String = withContext(Dispatchers.IO) {
+        val me = getOrCreateIdentity()
+        val allPeers = peerDao.getAllPeersOnce()
+        val friends = allPeers.filter { !it.isGroup }
+        val groups = allPeers.filter { it.isGroup }
+
+        val myAvatarB64 = getMyCompactAvatarBytes()
+            ?.takeIf { it.size <= 10_000 }
+            ?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+            ?: ""
+
+        val groupAvatars = groups.associate { g ->
+            g.peerId to runBlockingOrNullAvatar(g.avatarPath)
+        }
+
+        fun buildJson(includeAvatars: Boolean): String {
+            val root = JSONObject()
+            root.put("v", 1)
+            root.put("ts", System.currentTimeMillis() / 1000L)
+
+            val prof = JSONObject().apply {
+                put("displayName", me.displayName)
+                put("handle", me.handle)
+                put("useHandle", me.useHandle)
+                put("publicDirectoryEnabled", me.publicDirectoryEnabled)
+                if (includeAvatars && myAvatarB64.isNotBlank()) put("avatarB64", myAvatarB64)
+            }
+            root.put("profile", prof)
+
+            val settings = JSONObject().apply {
+                put("notificationsEnabled", me.notificationsEnabled)
+                put("notifyDirectChats", me.notifyDirectChats)
+                put("notifyGroupChats", me.notifyGroupChats)
+                put("notifyFriendPhotos", me.notifyFriendPhotos)
+                put("notifyFriendRequests", me.notifyFriendRequests)
+                put("groupAutoAddPolicy", me.groupAutoAddPolicy)
+                put("autoDeleteHours", me.autoDeleteHours)
+                put("shareActivityStatus", me.shareActivityStatus)
+                put("showStreaksAndScore", me.showStreaksAndScore)
+                put("shareLocation", me.shareLocation)
+                put("sharePreciseLocation", me.sharePreciseLocation)
+                put("showMapFeature", me.showMapFeature)
+                put("enableExternalFilters", me.enableExternalFilters)
+            }
+            root.put("settings", settings)
+
+            val peersArr = JSONArray()
+            for (p in friends) {
+                peersArr.put(JSONObject().apply {
+                    put("peerId", p.peerId)
+                    put("displayName", p.displayName)
+                    put("nostrPubHex", p.nostrPubHex ?: "")
+                    put("publicKeyBase64", p.publicKeyBase64)
+                    put("handle", p.handle)
+                    put("protocol", p.protocol)
+                    put("isApproved", p.isApproved)
+                    put("allowPhotos", p.allowPhotos)
+                    put("isBlocked", p.isBlocked)
+                    put("allowGroupAutoAdd", p.allowGroupAutoAdd)
+                    put("hasCustomNickname", p.hasCustomNickname)
+                    put("streakCount", p.streakCount)
+                    put("lastMySnapDay", p.lastMySnapDay)
+                    put("lastPeerSnapDay", p.lastPeerSnapDay)
+                    put("streakUpdatedDay", p.streakUpdatedDay)
+                })
+            }
+            root.put("peers", peersArr)
+
+            val groupsArr = JSONArray()
+            for (g in groups) {
+                val gAvB64 = if (includeAvatars) groupAvatars[g.peerId].orEmpty() else ""
+                groupsArr.put(JSONObject().apply {
+                    put("peerId", g.peerId)
+                    put("displayName", g.displayName)
+                    put("members", JSONArray(extractGroupMemberHexes(g)))
+                    if (gAvB64.isNotBlank()) put("avatarB64", gAvB64)
+                })
+            }
+            root.put("groups", groupsArr)
+            return root.toString()
+        }
+
+        val full = buildJson(includeAvatars = true)
+        if (full.toByteArray(StandardCharsets.UTF_8).size <= 48_000) full else buildJson(includeAvatars = false)
+    }
+
+    private suspend fun runBlockingOrNullAvatar(path: String?): String {
+        val bytes = getCompactAvatarBytesForPath(path) ?: return ""
+        return if (bytes.size <= 6_000) Base64.encodeToString(bytes, Base64.NO_WRAP) else ""
+    }
+
+    suspend fun applyEncryptedVaultPayloadJson(rawJson: String, eventCreatedAtSec: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@withContext false
+            val me = getOrCreateIdentity()
+            val prof = root.optJSONObject("profile")
+            val settings = root.optJSONObject("settings")
+
+            var restoredAvatarPath: String? = null
+            val avB64 = prof?.optString("avatarB64", "").orEmpty()
+            if (avB64.isNotBlank() && me.avatarPath.isNullOrBlank()) {
+                val bytes = runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    restoredAvatarPath = saveMediaBytes(bytes, "avatar_me_restored")
+                }
+            }
+
+            identityStore.applyRestoredVaultIdentitySettings(
+                displayName = prof?.optString("displayName", "")?.takeIf { it.isNotBlank() },
+                handle = prof?.optString("handle", ""),
+                useHandle = if (prof?.has("useHandle") == true) prof.optBoolean("useHandle", true) else null,
+                publicDirectoryEnabled = if (prof?.has("publicDirectoryEnabled") == true) prof.optBoolean("publicDirectoryEnabled", true) else null,
+                avatarPath = restoredAvatarPath,
+                notificationsEnabled = if (settings?.has("notificationsEnabled") == true) settings.optBoolean("notificationsEnabled", true) else null,
+                notifyDirectChats = if (settings?.has("notifyDirectChats") == true) settings.optBoolean("notifyDirectChats", true) else null,
+                notifyGroupChats = if (settings?.has("notifyGroupChats") == true) settings.optBoolean("notifyGroupChats", true) else null,
+                notifyFriendPhotos = if (settings?.has("notifyFriendPhotos") == true) settings.optBoolean("notifyFriendPhotos", true) else null,
+                notifyFriendRequests = if (settings?.has("notifyFriendRequests") == true) settings.optBoolean("notifyFriendRequests", true) else null,
+                groupAutoAddPolicy = settings?.optString("groupAutoAddPolicy", "")?.takeIf { it.isNotBlank() },
+                autoDeleteHours = if (settings?.has("autoDeleteHours") == true) settings.optInt("autoDeleteHours", 0) else null,
+                shareActivityStatus = if (settings?.has("shareActivityStatus") == true) settings.optBoolean("shareActivityStatus", false) else null,
+                showStreaksAndScore = if (settings?.has("showStreaksAndScore") == true) settings.optBoolean("showStreaksAndScore", true) else null,
+                shareLocation = if (settings?.has("shareLocation") == true) settings.optBoolean("shareLocation", false) else null,
+                sharePreciseLocation = if (settings?.has("sharePreciseLocation") == true) settings.optBoolean("sharePreciseLocation", false) else null,
+                showMapFeature = if (settings?.has("showMapFeature") == true) settings.optBoolean("showMapFeature", true) else null,
+                enableExternalFilters = if (settings?.has("enableExternalFilters") == true) settings.optBoolean("enableExternalFilters", true) else null,
+                vaultTsSeconds = eventCreatedAtSec
+            )
+
+            val peersArr = root.optJSONArray("peers") ?: JSONArray()
+            for (i in 0 until peersArr.length()) {
+                val pObj = peersArr.optJSONObject(i) ?: continue
+                val pubHex = pObj.optString("nostrPubHex", "").trim().lowercase()
+                val rawPeerId = pObj.optString("peerId", "").trim()
+                if (pubHex.isBlank() && rawPeerId.isBlank()) continue
+                val existing = (if (pubHex.isNotBlank()) peerDao.getPeerByNostrPubHex(pubHex) else null)
+                    ?: (if (rawPeerId.isNotBlank()) peerDao.getPeerById(rawPeerId) else null)
+                val targetId = existing?.peerId ?: rawPeerId.ifBlank { "nostr_${pubHex.take(16)}" }
+                val peer = PeerEntity(
+                    peerId = targetId,
+                    displayName = pObj.optString("displayName", existing?.displayName ?: "Ami"),
+                    publicKeyBase64 = pObj.optString("publicKeyBase64", existing?.publicKeyBase64 ?: ""),
+                    lastHost = existing?.lastHost ?: "Serveur privé",
+                    lastPort = existing?.lastPort ?: 443,
+                    isOnline = existing?.isOnline ?: false,
+                    lastSeenAt = existing?.lastSeenAt ?: 0L,
+                    lastFeedSyncAt = existing?.lastFeedSyncAt ?: 0L,
+                    addedAt = existing?.addedAt ?: System.currentTimeMillis(),
+                    unreadCount = existing?.unreadCount ?: 0,
+                    protocol = pObj.optString("protocol", existing?.protocol ?: PeerProtocol.NOSTR),
+                    nostrPubHex = pubHex.ifBlank { existing?.nostrPubHex },
+                    isApproved = pObj.optBoolean("isApproved", existing?.isApproved ?: true),
+                    handle = pObj.optString("handle", existing?.handle ?: ""),
+                    avatarPath = existing?.avatarPath,
+                    allowPhotos = pObj.optBoolean("allowPhotos", existing?.allowPhotos ?: true),
+                    streakCount = maxOf(existing?.streakCount ?: 0, pObj.optInt("streakCount", 0)),
+                    lastMySnapDay = maxOf(existing?.lastMySnapDay ?: 0L, pObj.optLong("lastMySnapDay", 0L)),
+                    lastPeerSnapDay = maxOf(existing?.lastPeerSnapDay ?: 0L, pObj.optLong("lastPeerSnapDay", 0L)),
+                    streakUpdatedDay = maxOf(existing?.streakUpdatedDay ?: 0L, pObj.optLong("streakUpdatedDay", 0L)),
+                    isGroup = false,
+                    hasCustomNickname = pObj.optBoolean("hasCustomNickname", existing?.hasCustomNickname ?: false),
+                    isBlocked = pObj.optBoolean("isBlocked", existing?.isBlocked ?: false),
+                    allowGroupAutoAdd = pObj.optBoolean("allowGroupAutoAdd", existing?.allowGroupAutoAdd ?: true)
+                )
+                peerDao.upsertPeer(peer)
+            }
+
+            val groupsArr = root.optJSONArray("groups") ?: JSONArray()
+            for (i in 0 until groupsArr.length()) {
+                val gObj = groupsArr.optJSONObject(i) ?: continue
+                val gId = gObj.optString("peerId", "").trim()
+                if (gId.isBlank()) continue
+                val gName = gObj.optString("displayName", "Groupe")
+                val mArr = gObj.optJSONArray("members") ?: JSONArray()
+                val hexes = buildList {
+                    for (m in 0 until mArr.length()) {
+                        val h = mArr.optString(m).trim().lowercase()
+                        if (h.isNotBlank()) add(h)
+                    }
+                }
+                val gAvB64 = gObj.optString("avatarB64", "")
+                val gAvBytes = if (gAvB64.isNotBlank()) runCatching { Base64.decode(gAvB64, Base64.DEFAULT) }.getOrNull() else null
+                ensureIncomingGroupExists(
+                    groupId = gId,
+                    groupName = gName,
+                    memberHexes = hexes,
+                    avatarBytes = gAvBytes
+                )
+            }
+            true
+        }
+
+    private fun scaleSquareAvatar(source: Bitmap, sizePx: Int): Bitmap {
+        val minSide = minOf(source.width, source.height).coerceAtLeast(1)
+        val xOffset = (source.width - minSide) / 2
+        val yOffset = (source.height - minSide) / 2
+        val cropped = Bitmap.createBitmap(source, xOffset, yOffset, minSide, minSide)
+        return Bitmap.createScaledBitmap(cropped, sizePx, sizePx, true).also {
+            if (cropped != source) cropped.recycle()
+        }
+    }
+
+    companion object {
+        fun epochDayLocal(timestampMillis: Long): Long {
+            val cal = Calendar.getInstance().apply { timeInMillis = timestampMillis }
+            val year = cal.get(Calendar.YEAR)
+            val dayOfYear = cal.get(Calendar.DAY_OF_YEAR)
+            return (year.toLong() * 366L) + dayOfYear.toLong()
+        }
+    }
+}

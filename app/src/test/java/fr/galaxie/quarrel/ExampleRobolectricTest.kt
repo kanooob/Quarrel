@@ -1,0 +1,266 @@
+package fr.galaxie.quarrel
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import fr.galaxie.quarrel.crypto.NostrCrypto
+import fr.galaxie.quarrel.data.identity.BiometricLockHelper
+import fr.galaxie.quarrel.data.local.ChatMessageEntity
+import fr.galaxie.quarrel.data.local.FeedPostEntity
+import fr.galaxie.quarrel.data.local.NexoDatabase
+import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.federation.NostrRelayClient
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ExampleRobolectricTest {
+
+    @Test
+    fun `read string from context`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val appName = context.getString(R.string.app_name)
+        assertEquals("Quarrel", appName)
+    }
+
+    @Test
+    fun `pin hash is deterministic per peer and differs for wrong pin`() {
+        val h1 = BiometricLockHelper.hashPin("peer-1", "1234")
+        val h2 = BiometricLockHelper.hashPin("peer-1", "1234")
+        val h3 = BiometricLockHelper.hashPin("peer-1", "9999")
+        val h4 = BiometricLockHelper.hashPin("peer-2", "1234")
+
+        assertTrue(h1.isNotEmpty())
+        assertEquals(h1, h2)
+        assertNotEquals(h1, h3)
+        assertNotEquals(h1, h4)
+    }
+
+    @Test
+    fun `chat message content hidden defaults to false`() {
+        val msg = ChatMessageEntity(
+            id = "m1",
+            peerId = "p1",
+            senderId = "me",
+            isFromMe = true,
+            text = "Salut",
+            timestamp = 1000L
+        )
+        assertFalse(msg.isContentHidden)
+        assertNull(msg.replyImagePath)
+    }
+
+    @Test
+    fun `room stores reply image path and deletes group on leave`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            runBlocking {
+                val group = PeerEntity(
+                    peerId = "grp_1",
+                    displayName = "Week-end",
+                    publicKeyBase64 = "pk",
+                    isGroup = true,
+                    groupMembersJson = """["aaaa","bbbb"]"""
+                )
+                db.peerDao().upsertPeer(group)
+                val msg = ChatMessageEntity(
+                    id = "m_reply_img",
+                    peerId = "grp_1",
+                    senderId = "me",
+                    isFromMe = true,
+                    text = "Trop belle photo !",
+                    timestamp = 2000L,
+                    replyToId = "post_1",
+                    replyPreview = "Coucher de soleil",
+                    replyImagePath = "/tmp/reply_thumb.jpg"
+                )
+                db.chatMessageDao().insertMessage(msg)
+
+                val loaded = db.chatMessageDao().getMessageById("m_reply_img")
+                assertNotNull(loaded)
+                assertEquals("/tmp/reply_thumb.jpg", loaded?.replyImagePath)
+
+                db.chatMessageDao().deleteConversation("grp_1")
+                db.peerDao().deletePeer("grp_1")
+                assertNull(db.peerDao().getPeerById("grp_1"))
+                assertNull(db.chatMessageDao().getMessageById("m_reply_img"))
+
+                val friend = PeerEntity(
+                    peerId = "friend_1",
+                    displayName = "npub1abc…",
+                    publicKeyBase64 = "pk"
+                )
+                db.peerDao().upsertPeer(friend)
+                assertFalse(db.peerDao().getPeerById("friend_1")!!.hasCustomNickname)
+                db.peerDao().updatePeerDisplayName("friend_1", "Camille", true)
+                val updatedFriend = db.peerDao().getPeerById("friend_1")
+                assertEquals("Camille", updatedFriend?.displayName)
+                assertTrue(updatedFriend?.hasCustomNickname == true)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `room blocking, group auto add toggle, and exclusive audience posts work properly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            runBlocking {
+                val friend = PeerEntity(
+                    peerId = "peer_a",
+                    displayName = "Lucas",
+                    publicKeyBase64 = "pk_a",
+                    isApproved = true
+                )
+                db.peerDao().upsertPeer(friend)
+                db.feedPostDao().insertPost(
+                    FeedPostEntity(
+                        id = "post_friend",
+                        authorId = "peer_a",
+                        authorName = "Lucas",
+                        caption = "Photo test",
+                        timestamp = 1000L
+                    )
+                )
+                db.feedPostDao().insertPost(
+                    FeedPostEntity(
+                        id = "post_targeted",
+                        authorId = "me",
+                        authorName = "Moi",
+                        caption = "Juste pour Lucas",
+                        timestamp = 2000L,
+                        audiencePeerId = "peer_a",
+                        audienceLabel = "Lucas"
+                    )
+                )
+
+                assertEquals(1, db.peerDao().observeApprovedPeers().first().size)
+                assertEquals(0, db.peerDao().observeBlockedPeers().first().size)
+                assertEquals(2, db.feedPostDao().observeApprovedFriendsFeed("me", "").first().size)
+
+                // Block friend -> excluded from approved peers and feed, listed in blocked peers
+                db.peerDao().setPeerBlocked("peer_a", true)
+                assertEquals(0, db.peerDao().observeApprovedPeers().first().size)
+                assertEquals(1, db.peerDao().observeBlockedPeers().first().size)
+                val feedWhileBlocked = db.feedPostDao().observeApprovedFriendsFeed("me", "").first()
+                assertEquals(1, feedWhileBlocked.size)
+                assertEquals("post_targeted", feedWhileBlocked.first().id)
+                assertEquals("peer_a", feedWhileBlocked.first().audiencePeerId)
+                assertEquals("Lucas", feedWhileBlocked.first().audienceLabel)
+
+                // Unblock restores visibility; toggle group auto-add per friend
+                db.peerDao().setPeerBlocked("peer_a", false)
+                assertEquals(1, db.peerDao().observeApprovedPeers().first().size)
+                assertEquals(0, db.peerDao().observeBlockedPeers().first().size)
+
+                db.peerDao().setPeerAllowGroupAutoAdd("peer_a", false)
+                assertFalse(db.peerDao().getPeerById("peer_a")!!.allowGroupAutoAdd)
+                db.peerDao().setPeerAllowGroupAutoAdd("peer_a", true)
+                assertTrue(db.peerDao().getPeerById("peer_a")!!.allowGroupAutoAdd)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `nostr directory profile resolution drops released or deleted handles`() {
+        val alice = NostrCrypto.generateKeyPair()
+        val bob = NostrCrypto.generateKeyPair()
+        val client = NostrRelayClient()
+
+        fun profileEvent(pubHex: String, createdAt: Long, id: String, handle: String, name: String): JSONObject =
+            JSONObject().apply {
+                put("id", id)
+                put("pubkey", pubHex)
+                put("kind", 30078)
+                put("created_at", createdAt)
+                put("tags", JSONArray().apply {
+                    put(JSONArray(listOf("d", "nexo-profile")))
+                    put(JSONArray(listOf("t", "nexo-dir")))
+                })
+                put("content", JSONObject().apply {
+                    put("handle", handle)
+                    put("display_name", name)
+                }.toString())
+            }
+
+        val aliceOld = profileEvent(alice.publicKeyHex, 100L, "ev1", "galaxie", "Alice")
+        val aliceCleared = profileEvent(alice.publicKeyHex, 200L, "ev2", "", "Alice")
+        val bobClaim = profileEvent(bob.publicKeyHex, 250L, "ev3", "galaxie", "Bob")
+
+        val resolvedAfterRename = client.resolveEffectiveProfiles(
+            profileEvents = listOf(aliceOld, aliceCleared, bobClaim),
+            deletionEvents = emptyList()
+        )
+        assertEquals(1, resolvedAfterRename.size)
+        assertEquals(bob.publicKeyHex, resolvedAfterRename.first().pubHex)
+        assertEquals("galaxie", resolvedAfterRename.first().handle)
+
+        val bobDelete = JSONObject().apply {
+            put("id", "del1")
+            put("pubkey", bob.publicKeyHex)
+            put("kind", 5)
+            put("created_at", 300L)
+            put("tags", JSONArray().apply {
+                put(JSONArray(listOf("a", "30078:${bob.publicKeyHex}:nexo-profile")))
+            })
+            put("content", "released")
+        }
+        val resolvedAfterDelete = client.resolveEffectiveProfiles(
+            profileEvents = listOf(bobClaim),
+            deletionEvents = listOf(bobDelete)
+        )
+        assertTrue(resolvedAfterDelete.isEmpty())
+    }
+
+    @Test
+    fun `nip59 gift wrap unwrap verifies signatures and hides metadata`() {
+        val alice = NostrCrypto.generateKeyPair()
+        val bob = NostrCrypto.generateKeyPair()
+        val eve = NostrCrypto.generateKeyPair()
+        val payload = """{"nx":"chat","id":"gw1","text":"Message 100% anonyme"}"""
+
+        val giftWrap = NostrCrypto.createGiftWrappedEvent(
+            senderPrivHex = alice.privateKeyHex,
+            recipientPubHex = bob.publicKeyHex,
+            content = payload
+        )
+
+        val unwrappedByBob = NostrCrypto.unwrapGiftWrap(bob.privateKeyHex, giftWrap.toJsonObject())
+        assertNotNull(unwrappedByBob)
+        assertEquals(alice.publicKeyHex, unwrappedByBob!!.senderPubHex)
+        assertEquals(bob.publicKeyHex, unwrappedByBob.recipientPubHex)
+        assertEquals(payload, unwrappedByBob.content)
+        assertEquals(14, unwrappedByBob.rumorKind)
+
+        // Eve cannot unwrap Bob's gift wrap
+        assertNull(NostrCrypto.unwrapGiftWrap(eve.privateKeyHex, giftWrap.toJsonObject()))
+
+        // Tampered outer event fails Schnorr verification
+        val tamperedJson = giftWrap.toJsonObject().apply {
+            put("created_at", giftWrap.createdAt + 1L)
+        }
+        assertNull(NostrCrypto.unwrapGiftWrap(bob.privateKeyHex, tamperedJson))
+    }
+}
