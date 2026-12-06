@@ -45,7 +45,7 @@ data class LocalIdentity(
     val avatarPath: String? = null,
     val activityType: String = "",
     val activityDetail: String = "",
-    val shareActivityStatus: Boolean = false,
+    val shareActivityStatus: Boolean = true,
     val showStreaksAndScore: Boolean = true,
     val shareLocation: Boolean = false,
     val showMapFeature: Boolean = true,
@@ -241,7 +241,7 @@ private data class SavedAccountRecord(
                 avatarPath = obj.optString("avatarPath", "").takeIf { it.isNotBlank() && it != "null" },
                 activityType = obj.optString("activityType", ""),
                 activityDetail = obj.optString("activityDetail", ""),
-                shareActivityStatus = obj.optBoolean("shareActivityStatus", false),
+                shareActivityStatus = obj.optBoolean("shareActivityStatus", true),
                 showStreaksAndScore = obj.optBoolean("showStreaksAndScore", true),
                 shareLocation = obj.optBoolean("shareLocation", false),
                 showMapFeature = obj.optBoolean("showMapFeature", true),
@@ -293,6 +293,7 @@ class IdentityStore(private val context: Context) {
     private val keyActivityType = stringPreferencesKey("activity_type")
     private val keyActivityDetail = stringPreferencesKey("activity_detail")
     private val keyShareActivity = booleanPreferencesKey("share_activity_status")
+    private val keyShareActivityDefaultMigrated = booleanPreferencesKey("share_activity_default_migrated_v1")
     private val keyShowStreaksAndScore = booleanPreferencesKey("show_streaks_and_score")
     private val keyShareLocation = booleanPreferencesKey("share_location")
     private val keyShowMapFeature = booleanPreferencesKey("show_map_feature")
@@ -390,7 +391,7 @@ class IdentityStore(private val context: Context) {
             avatarPath = prefs[keyAvatarPath]?.takeIf { it.isNotBlank() },
             activityType = prefs[keyActivityType] ?: "",
             activityDetail = prefs[keyActivityDetail] ?: "",
-            shareActivityStatus = prefs[keyShareActivity] ?: false,
+            shareActivityStatus = prefs[keyShareActivity] ?: true,
             showStreaksAndScore = prefs[keyShowStreaksAndScore] ?: true,
             shareLocation = prefs[keyShareLocation] ?: false,
             showMapFeature = prefs[keyShowMapFeature] ?: true,
@@ -623,6 +624,20 @@ class IdentityStore(private val context: Context) {
             notificationsEnabled = finalNotifs,
             dbName = currentDbName
         )
+    }
+
+    suspend fun ensureShareActivityDefaultMigrated() {
+        val currentPrefs = context.identityDataStore.data.first()
+        if (currentPrefs[keyShareActivityDefaultMigrated] == true) return
+        context.identityDataStore.edit { prefs ->
+            if (prefs[keyShareActivityDefaultMigrated] != true) {
+                prefs[keyShareActivityDefaultMigrated] = true
+                if (prefs[keyShareActivity] != true) {
+                    prefs[keyShareActivity] = true
+                    syncActiveRecordIntoSavedList(prefs)
+                }
+            }
+        }
     }
 
     suspend fun updateDisplayName(newName: String) {
@@ -1020,7 +1035,7 @@ class IdentityStore(private val context: Context) {
                 avatarPath = null,
                 activityType = "",
                 activityDetail = "",
-                shareActivityStatus = false,
+                shareActivityStatus = true,
                 showStreaksAndScore = true,
                 shareLocation = false,
                 showMapFeature = true,
@@ -1149,7 +1164,7 @@ class IdentityStore(private val context: Context) {
                     avatarPath = null,
                     activityType = "",
                     activityDetail = "",
-                    shareActivityStatus = false,
+                    shareActivityStatus = true,
                     showStreaksAndScore = true,
                     shareLocation = false,
                     showMapFeature = true,

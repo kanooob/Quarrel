@@ -106,6 +106,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import fr.galaxie.quarrel.data.repository.NexoRepository
+import fr.galaxie.quarrel.ui.components.ActivityRichCard
 import fr.galaxie.quarrel.ui.components.ActivityStatusPill
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.StreakBadge
@@ -375,6 +376,7 @@ fun PeerProfileScreen(
                         peerId = peer.peerId,
                         size = 80.dp,
                         isOnline = if (peer.isGroup) null else peer.isOnline,
+                        presenceStatus = if (peer.isGroup) null else peer.presenceStatus.ifBlank { if (peer.isOnline) "online" else "offline" },
                         avatarPath = peer.avatarPath,
                         isGroup = peer.isGroup,
                         onClick = {
@@ -428,7 +430,8 @@ fun PeerProfileScreen(
                         if (!peer.isGroup && showActivityStatus && peer.activityType.isNotBlank()) {
                             ActivityStatusPill(
                                 activityType = peer.activityType,
-                                activityDetail = peer.activityDetail
+                                activityDetail = peer.activityDetail,
+                                compact = true
                             )
                         }
 
@@ -494,6 +497,13 @@ fun PeerProfileScreen(
                             Text("Envoyer photo", color = SnapBlue, fontWeight = FontWeight.SemiBold)
                         }
                     }
+                }
+
+                if (!peer.isGroup && showActivityStatus && peer.activityType.isNotBlank()) {
+                    ActivityRichCard(
+                        activityType = peer.activityType,
+                        activityDetail = peer.activityDetail
+                    )
                 }
 
                 if (showStreaks) {

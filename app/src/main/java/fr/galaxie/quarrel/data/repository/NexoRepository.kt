@@ -121,6 +121,9 @@ class NexoRepository(
     suspend fun setShareActivityStatus(enabled: Boolean) =
         identityStore.setShareActivityStatus(enabled)
 
+    suspend fun ensureShareActivityDefaultMigrated() =
+        identityStore.ensureShareActivityDefaultMigrated()
+
     suspend fun setShowStreaksAndScore(enabled: Boolean) =
         identityStore.setShowStreaksAndScore(enabled)
 
@@ -577,14 +580,16 @@ class NexoRepository(
         type: String,
         detail: String,
         updatedAt: Long,
-        seenAt: Long
+        seenAt: Long,
+        presenceStatus: String = ""
     ) {
         peerDao.updatePeerActivity(peerId, type, detail, updatedAt)
-        peerDao.updatePeerOnlineStatus(peerId, isOnline, seenAt)
+        peerDao.updatePeerOnlineStatus(peerId, isOnline, seenAt, presenceStatus)
     }
 
     suspend fun markStalePeersOffline(staleBeforeMillis: Long) {
         peerDao.markStalePeersOffline(staleBeforeMillis)
+        peerDao.clearStalePeerActivities(staleBeforeMillis - 120_000L)
     }
 
     suspend fun updatePeerLocation(
@@ -1367,14 +1372,22 @@ class NexoRepository(
                             val ts = json.optLong("ts", System.currentTimeMillis())
                             val isPlayingMedia = fr.galaxie.quarrel.data.local.ActivityType.isMediaActivity(actType)
                             val reportedOnline = json.optBoolean("online", actType.isNotBlank())
-                            val fresh = (System.currentTimeMillis() - ts) < 120_000L
+                            val reportedStatus = json.optString("status", "")
+                            val fresh = (System.currentTimeMillis() - ts) < 180_000L
+                            val effectiveOnline = (reportedOnline || isPlayingMedia) && fresh
+                            val effectiveStatus = if (!effectiveOnline) {
+                                "offline"
+                            } else {
+                                reportedStatus.takeIf { it in setOf("online", "idle", "dnd", "offline") } ?: "online"
+                            }
                             updatePeerPresence(
                                 peerId = senderId,
-                                isOnline = (reportedOnline || isPlayingMedia) && fresh,
+                                isOnline = effectiveOnline,
                                 type = actType,
                                 detail = json.optString("activityDetail", ""),
                                 updatedAt = ts,
-                                seenAt = ts
+                                seenAt = ts,
+                                presenceStatus = effectiveStatus
                             )
                             return true
                         }

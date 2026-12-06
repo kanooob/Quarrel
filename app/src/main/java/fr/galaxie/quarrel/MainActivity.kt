@@ -310,6 +310,7 @@ fun NexoAppRoot(
     val allMessages by viewModel.allMessages.collectAsStateWithLifecycle()
     val p2pStatus by viewModel.p2pStatus.collectAsStateWithLifecycle()
     val federationSyncState by viewModel.federationSyncState.collectAsStateWithLifecycle()
+    val discordSyncState by viewModel.discordSyncState.collectAsStateWithLifecycle()
     val isSelfOnline by viewModel.isSelfOnline.collectAsStateWithLifecycle()
     val pendingOutboxCount by viewModel.pendingOutboxCount.collectAsStateWithLifecycle()
     val handleSearchState by viewModel.handleSearchState.collectAsStateWithLifecycle()
@@ -665,6 +666,7 @@ fun NexoAppRoot(
                                 blockedPeers = blockedPeers,
                                 pendingServerPeers = pendingServerPeers,
                                 syncState = federationSyncState,
+                                discordSyncState = discordSyncState,
                                 p2pStatus = p2pStatus,
                                 onBack = { navController.popBackStack() },
                                 onOpenProfile = { navController.navigate(NexoRoutes.PROFILE) },
@@ -810,7 +812,7 @@ fun NexoAppRoot(
                                     allPeers = peers,
                                     messages = peerMessages,
                                     showStreaks = currentIdentity.showStreaksAndScore,
-                                    showActivityStatus = currentIdentity.shareActivityStatus,
+                                    showActivityStatus = true,
                                     onToggleAllowPhotos = { allowPhotos ->
                                         viewModel.setPeerAllowPhotos(peerId, allowPhotos)
                                     },

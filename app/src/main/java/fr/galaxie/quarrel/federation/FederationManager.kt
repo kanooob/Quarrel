@@ -692,19 +692,27 @@ class FederationManager(
                                             "presence" -> {
                                                 if (!isMine && existingPeer != null) {
                                                     val ts = json.optLong("ts", item.createdAtMillis)
-                                                    if (ts >= existingPeer.activityUpdatedAt) {
+                                                    if (ts > existingPeer.activityUpdatedAt) {
                                                         val actType = json.optString("activityType", "")
                                                         val actDetail = json.optString("activityDetail", "")
                                                         val isPlayingMedia = fr.galaxie.quarrel.data.local.ActivityType.isMediaActivity(actType)
                                                         val reportedOnline = json.optBoolean("online", actType.isNotBlank())
-                                                        val fresh = (System.currentTimeMillis() - ts) < 120_000L
+                                                        val reportedStatus = json.optString("status", "")
+                                                        val fresh = (System.currentTimeMillis() - ts) < 180_000L
+                                                        val effectiveOnline = (reportedOnline || isPlayingMedia) && fresh
+                                                        val effectiveStatus = if (!effectiveOnline) {
+                                                            "offline"
+                                                        } else {
+                                                            reportedStatus.takeIf { it in setOf("online", "idle", "dnd", "offline") } ?: "online"
+                                                        }
                                                         repository.updatePeerPresence(
                                                             peerId = existingPeer.peerId,
-                                                            isOnline = (reportedOnline || isPlayingMedia) && fresh,
+                                                            isOnline = effectiveOnline,
                                                             type = actType,
                                                             detail = actDetail,
                                                             updatedAt = ts,
-                                                            seenAt = ts
+                                                            seenAt = ts,
+                                                            presenceStatus = effectiveStatus
                                                         )
                                                     }
                                                 }
@@ -1230,7 +1238,8 @@ class FederationManager(
     suspend fun broadcastPresenceToApprovedPeers(
         activityType: String,
         activityDetail: String,
-        isOnline: Boolean = true
+        isOnline: Boolean = true,
+        presenceStatus: String = if (isOnline) "online" else "offline"
     ) =
         withContext(Dispatchers.IO) {
             val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
@@ -1239,6 +1248,7 @@ class FederationManager(
             val payload = JSONObject().apply {
                 put("nx", "presence")
                 put("online", isOnline)
+                put("status", presenceStatus)
                 put("activityType", activityType)
                 put("activityDetail", activityDetail)
                 put("ts", System.currentTimeMillis())
@@ -1413,6 +1423,29 @@ class FederationManager(
         )
         for (relay in relays) {
             nostrClient.publishEvent(relay.url, ev)
+        }
+        if (me.isOnboarded) {
+            val effectiveStatus = when {
+                me.discordUserId.isNotBlank() && me.discordStatus != "offline" -> me.discordStatus
+                else -> "online"
+            }
+            val presenceJson = JSONObject().apply {
+                put("nx", "presence")
+                put("online", true)
+                put("status", effectiveStatus)
+                put("activityType", if (me.shareActivityStatus) me.activityType else "")
+                put("activityDetail", if (me.shareActivityStatus) me.activityDetail else "")
+                put("ts", System.currentTimeMillis())
+            }.toString()
+            val presenceEv = NostrCrypto.createGiftWrappedEvent(
+                senderPrivHex = me.nostrPrivateKeyHex,
+                recipientPubHex = theirNostrPubHex,
+                content = presenceJson,
+                rumorTags = listOf(listOf("p", theirNostrPubHex))
+            )
+            for (relay in relays) {
+                nostrClient.publishEvent(relay.url, presenceEv)
+            }
         }
     }
 

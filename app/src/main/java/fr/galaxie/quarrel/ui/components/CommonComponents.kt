@@ -23,6 +23,13 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.LaptopMac
+import androidx.compose.material.icons.rounded.LocalCafe
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,10 +54,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -325,38 +334,230 @@ fun StreakBadge(
     }
 }
 
+fun activityAccentColor(activityType: String): Color = when (activityType) {
+    ActivityType.MUSIC -> DiscordGreen
+    ActivityType.GAMING -> Color(0xFF7983F5)
+    ActivityType.VIDEO -> WarmCoral
+    ActivityType.STREAMING -> Color(0xFFA855F7)
+    ActivityType.COMPETING -> AmberPulse
+    ActivityType.CHILL -> QuarrelCyan
+    ActivityType.WORK -> QuarrelOliveLight
+    else -> QuarrelCyan
+}
+
+fun activityCustomIconVector(activityType: String): ImageVector = when (activityType) {
+    ActivityType.MUSIC -> Icons.Rounded.MusicNote
+    ActivityType.VIDEO -> Icons.Rounded.PlayCircle
+    ActivityType.GAMING -> Icons.Rounded.SportsEsports
+    ActivityType.STREAMING -> Icons.Rounded.Sensors
+    ActivityType.COMPETING -> Icons.Rounded.EmojiEvents
+    ActivityType.CHILL -> Icons.Rounded.LocalCafe
+    ActivityType.WORK -> Icons.Rounded.LaptopMac
+    else -> Icons.Rounded.MusicNote
+}
+
+@Composable
+fun ActivityCustomIcon(
+    activityType: String,
+    modifier: Modifier = Modifier,
+    size: Dp = 14.dp,
+    tint: Color = activityAccentColor(activityType),
+    withBadge: Boolean = false
+) {
+    if (activityType.isBlank()) return
+    val icon = activityCustomIconVector(activityType)
+    if (withBadge) {
+        Box(
+            modifier = modifier
+                .size(size + 6.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(tint.copy(alpha = 0.20f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = ActivityType.label(activityType),
+                tint = tint,
+                modifier = Modifier.size(size)
+            )
+        }
+    } else {
+        Icon(
+            imageVector = icon,
+            contentDescription = ActivityType.label(activityType),
+            tint = tint,
+            modifier = modifier.size(size)
+        )
+    }
+}
+
 @Composable
 fun ActivityStatusPill(
     activityType: String,
     activityDetail: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val parsed = remember(activityDetail) { ActivityType.parseRichDetail(activityDetail) }
     var nowMs by remember(activityDetail) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(parsed.startedAt, activityType) {
-        if (activityType.isNotBlank() && parsed.startedAt > 0L) {
+    LaunchedEffect(parsed.startedAt, activityType, compact) {
+        if (!compact && activityType.isNotBlank() && parsed.startedAt > 0L) {
             while (true) {
                 nowMs = System.currentTimeMillis()
                 delay(1000L)
             }
         }
     }
-    val formatted = ActivityType.formatDisplay(activityType, activityDetail, nowMs)
-    if (formatted.isBlank()) return
+    val text = if (compact) {
+        ActivityType.formatShortTitle(activityType, activityDetail)
+    } else {
+        ActivityType.formatHeadline(activityType, activityDetail, nowMs, includeElapsed = true)
+    }
+    if (text.isBlank()) return
+    val accent = activityAccentColor(activityType)
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(50),
-        color = QuarrelCyan.copy(alpha = 0.14f)
+        color = accent.copy(alpha = if (compact) 0.14f else 0.15f),
+        border = BorderStroke(0.75.dp, accent.copy(alpha = 0.30f))
     ) {
-        Text(
-            text = formatted,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Medium,
-            color = QuarrelCyan,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(
+                horizontal = if (compact) 7.dp else 9.dp,
+                vertical = if (compact) 2.dp else 3.dp
+            )
+        ) {
+            ActivityCustomIcon(
+                activityType = activityType,
+                size = if (compact) 12.dp else 13.dp,
+                tint = accent
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (compact) FontWeight.SemiBold else FontWeight.Medium,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+fun ActivityRichCard(
+    activityType: String,
+    activityDetail: String,
+    modifier: Modifier = Modifier
+) {
+    if (activityType.isBlank()) return
+    val parsed = remember(activityDetail) { ActivityType.parseRichDetail(activityDetail) }
+    var nowMs by remember(activityDetail) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(parsed.startedAt, activityType) {
+        if (parsed.startedAt > 0L) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(1000L)
+            }
+        }
+    }
+    val accent = activityAccentColor(activityType)
+    val title = ActivityType.formatShortTitle(activityType, activityDetail)
+    val elapsed = ActivityType.formatElapsed(parsed.startedAt, nowMs)
+    val subtitle = parsed.details.takeIf { it.isNotBlank() && it != title }
+    val stateLine = parsed.state.takeIf { it.isNotBlank() }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = accent.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accent.copy(alpha = 0.18f))
+                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                ActivityCustomIcon(
+                    activityType = activityType,
+                    size = 21.dp,
+                    tint = accent
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = ActivityType.verb(activityType).uppercase(Locale.getDefault()),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
+                        letterSpacing = 0.6.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = accent,
+                        maxLines = 1
+                    )
+                    if (elapsed.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = accent.copy(alpha = 0.18f)
+                        ) {
+                            Text(
+                                text = elapsed,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = accent,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (stateLine != null) {
+                    Text(
+                        text = stateLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
     }
 }
 

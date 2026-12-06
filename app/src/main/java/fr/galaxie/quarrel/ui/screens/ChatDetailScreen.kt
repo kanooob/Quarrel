@@ -174,7 +174,6 @@ fun ChatDetailScreen(
     }
 
     val showStreaks = identity?.showStreaksAndScore ?: true
-    val showActivity = identity?.shareActivityStatus ?: true
     val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
     val activeStreak = peer?.let { effectiveStreakCount(it, todayDay) } ?: 0
     val expiringStreak = peer?.let { isStreakExpiringSoon(it, todayDay) } ?: false
@@ -313,6 +312,7 @@ fun ChatDetailScreen(
                                 peerId = peer.peerId,
                                 size = 40.dp,
                                 isOnline = if (peer.isGroup) null else peer.isOnline,
+                                presenceStatus = if (peer.isGroup) null else peer.presenceStatus.ifBlank { if (peer.isOnline) "online" else "offline" },
                                 avatarPath = peer.avatarPath,
                                 isGroup = peer.isGroup,
                                 onClick = onOpenPeerProfile
@@ -339,31 +339,38 @@ fun ChatDetailScreen(
                                         )
                                     }
                                 }
-                                val hasFriendActivity = !peer.isGroup && showActivity && peer.activityType.isNotBlank()
+                                val hasFriendActivity = !peer.isGroup && peer.activityType.isNotBlank()
                                 val subtitle = when {
                                     peer.isGroup -> "Groupe privé"
-                                    !peer.allowPhotos -> "Photos masquées • Discussion active"
+                                    !peer.allowPhotos -> "Photos masquées"
                                     peer.isOnline -> "En ligne"
                                     else -> "Privé"
                                 }
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = when {
-                                        peer.isGroup -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        !peer.allowPhotos -> MaterialTheme.colorScheme.onSurfaceVariant
-                                        peer.isOnline -> CyberEmerald
-                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (hasFriendActivity) {
-                                    ActivityStatusPill(
-                                        activityType = peer.activityType,
-                                        activityDetail = peer.activityDetail,
-                                        modifier = Modifier.padding(top = 2.dp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(top = 1.dp)
+                                ) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when {
+                                            peer.isGroup -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            !peer.allowPhotos -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            peer.isOnline -> CyberEmerald
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                    if (hasFriendActivity) {
+                                        ActivityStatusPill(
+                                            activityType = peer.activityType,
+                                            activityDetail = peer.activityDetail,
+                                            compact = true,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                    }
                                 }
                             }
                         }

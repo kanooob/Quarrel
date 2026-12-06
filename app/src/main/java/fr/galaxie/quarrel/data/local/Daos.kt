@@ -41,7 +41,7 @@ interface PeerDao {
     @Query("SELECT * FROM peers WHERE peerId = :peerId LIMIT 1")
     suspend fun getPeerById(peerId: String): PeerEntity?
 
-    @Query("SELECT * FROM peers WHERE LOWER(nostrPubHex) = LOWER(:pubHex) AND isGroup = 0 LIMIT 1")
+    @Query("SELECT * FROM peers WHERE LOWER(nostrPubHex) = LOWER(:pubHex) AND isGroup = 0 ORDER BY isApproved DESC, addedAt ASC LIMIT 1")
     suspend fun getPeerByNostrPubHex(pubHex: String): PeerEntity?
 
     @Query("SELECT * FROM peers WHERE LOWER(handle) = LOWER(:handle) AND isGroup = 0 LIMIT 1")
@@ -67,6 +67,16 @@ interface PeerDao {
 
     @Query("UPDATE peers SET handle = :handle WHERE peerId = :peerId")
     suspend fun updatePeerHandle(peerId: String, handle: String)
+
+    @Query(
+        """
+        UPDATE peers
+        SET nostrPubHex = CASE WHEN :nostrPubHex != '' THEN :nostrPubHex ELSE nostrPubHex END,
+            handle = CASE WHEN :handle != '' AND handle = '' THEN :handle ELSE handle END
+        WHERE peerId = :peerId
+        """
+    )
+    suspend fun linkPeerNostrIdentity(peerId: String, nostrPubHex: String, handle: String)
 
     @Query("UPDATE peers SET avatarPath = :avatarPath WHERE peerId = :peerId")
     suspend fun updatePeerAvatar(peerId: String, avatarPath: String?)
@@ -117,13 +127,16 @@ interface PeerDao {
         seenAt: Long
     )
 
-    @Query("UPDATE peers SET isOnline = :isOnline, lastSeenAt = :seenAt WHERE peerId = :peerId")
-    suspend fun updatePeerOnlineStatus(peerId: String, isOnline: Boolean, seenAt: Long)
+    @Query("UPDATE peers SET isOnline = :isOnline, presenceStatus = :presenceStatus, lastSeenAt = :seenAt WHERE peerId = :peerId")
+    suspend fun updatePeerOnlineStatus(peerId: String, isOnline: Boolean, seenAt: Long, presenceStatus: String = "")
 
-    @Query("UPDATE peers SET isOnline = 0 WHERE isGroup = 0 AND isOnline = 1 AND lastSeenAt < :staleBeforeMillis")
+    @Query("UPDATE peers SET isOnline = 0, presenceStatus = CASE WHEN presenceStatus != '' THEN 'offline' ELSE '' END WHERE isGroup = 0 AND isOnline = 1 AND lastSeenAt < :staleBeforeMillis")
     suspend fun markStalePeersOffline(staleBeforeMillis: Long)
 
-    @Query("UPDATE peers SET isOnline = 0 WHERE protocol = 'P2P'")
+    @Query("UPDATE peers SET activityType = '', activityDetail = '' WHERE isGroup = 0 AND isOnline = 0 AND activityType != '' AND activityUpdatedAt > 0 AND activityUpdatedAt < :staleBeforeMillis")
+    suspend fun clearStalePeerActivities(staleBeforeMillis: Long)
+
+    @Query("UPDATE peers SET isOnline = 0, presenceStatus = CASE WHEN presenceStatus != '' THEN 'offline' ELSE '' END WHERE protocol = 'P2P'")
     suspend fun markAllOffline()
 
     @Query("UPDATE peers SET lastFeedSyncAt = :syncAt WHERE peerId = :peerId")
@@ -206,6 +219,22 @@ interface FeedPostDao {
             OR (:myNostrPubHex != '' AND LOWER(authorNostrPubHex) = LOWER(:myNostrPubHex))
             OR authorId IN (SELECT peerId FROM peers WHERE isApproved = 1 AND isBlocked = 0)
             OR (authorNostrPubHex IS NOT NULL AND LOWER(authorNostrPubHex) IN (SELECT LOWER(nostrPubHex) FROM peers WHERE isApproved = 1 AND isBlocked = 0 AND nostrPubHex IS NOT NULL))
+            OR (
+                audiencePeerId IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM peers g
+                    WHERE g.isGroup = 1 AND g.isApproved = 1 AND g.isBlocked = 0
+                    AND (',' || audiencePeerId || ',') LIKE ('%,' || g.peerId || ',%')
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM peers b
+                    WHERE b.isBlocked = 1
+                    AND (
+                        b.peerId = feed_posts.authorId
+                        OR (feed_posts.authorNostrPubHex IS NOT NULL AND b.nostrPubHex IS NOT NULL AND LOWER(b.nostrPubHex) = LOWER(feed_posts.authorNostrPubHex))
+                    )
+                )
+            )
         )
         ORDER BY timestamp DESC
         """

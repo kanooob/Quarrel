@@ -27,6 +27,7 @@ import fr.galaxie.quarrel.federation.FederationManager
 import fr.galaxie.quarrel.federation.FederationSyncState
 import fr.galaxie.quarrel.federation.NostrDirectoryProfile
 import fr.galaxie.quarrel.notifications.NexoNotificationHelper
+import fr.galaxie.quarrel.notifications.NexoNotificationListenerService
 import fr.galaxie.quarrel.p2p.InviteLinkCodec
 import fr.galaxie.quarrel.p2p.P2pEngine
 import fr.galaxie.quarrel.p2p.P2pStatus
@@ -65,6 +66,13 @@ data class PendingChatReply(
     val replyToId: String? = null,
     val previewText: String = "",
     val imagePath: String? = null
+)
+
+data class DiscordSyncUiState(
+    val isSyncing: Boolean = false,
+    val isSyncedWithLanyard: Boolean = false,
+    val needsLanyardJoin: Boolean = false,
+    val statusMessage: String? = null
 )
 
 class NexoViewModel(application: Application) : AndroidViewModel(application) {
@@ -125,13 +133,17 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         if (me?.isOnboarded != true) {
             false
         } else {
-            val connectedInApp = fg && (fed.activeServerCount > 0 || p2p.isListening)
+            val hasDiscordOnline = me.discordUserId.isNotBlank() && me.discordStatus != "offline"
+            val connectedInApp = fg && (fed.activeServerCount > 0 || p2p.isListening || hasDiscordOnline)
             connectedInApp || media
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _feedbackMessage = MutableStateFlow<String?>(null)
     val feedbackMessage: StateFlow<String?> = _feedbackMessage.asStateFlow()
+
+    private val _discordSyncState = MutableStateFlow(DiscordSyncUiState())
+    val discordSyncState: StateFlow<DiscordSyncUiState> = _discordSyncState.asStateFlow()
 
     private val _handleSearchState = MutableStateFlow(HandleSearchUiState())
     val handleSearchState: StateFlow<HandleSearchUiState> = _handleSearchState.asStateFlow()
@@ -141,23 +153,45 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
 
     private var serverPollJob: Job? = null
     private var handleSearchJob: Job? = null
+    private var discordOAuthJob: Job? = null
+    private var pendingDiscordVerifier: String = ""
+    private var pendingDiscordState: String = ""
+    private var lastActivityFromDiscord: Boolean = false
+    private var lastActivityFromAutoAudio: Boolean = false
+    private var lastAutoDetectedDetail: String = ""
     private var lastObservedPeerId: String? = null
+    private var lastPresenceBroadcastAtMs: Long = 0L
+    private var lastPresenceSignature: String = ""
 
     init {
         NexoNotificationHelper.ensureChannels(application)
         viewModelScope.launch {
             repository.getOrCreateIdentity()
+            repository.ensureShareActivityDefaultMigrated()
             repository.ensureDefaultFreeEncryptedServersSeeded()
             repository.pruneExpiredMessages()
         }
         viewModelScope.launch {
+            NexoNotificationListenerService.mediaUpdateEvents
+                .collectLatest { tick ->
+                    if (tick == 0L) return@collectLatest
+                    delay(350L)
+                    if (identity.value?.autoDetectAudioActivity == true) {
+                        refreshDiscordAndAudioActivity()
+                    }
+                }
+        }
+        viewModelScope.launch {
             isSelfOnline
                 .collectLatest { onlineNow ->
-                    val me = identity.value ?: return@collectLatest
-                    if (me.isOnboarded && me.shareActivityStatus) {
-                        broadcastCurrentPresence(me.activityType, me.activityDetail, onlineNow)
-                    } else if (me.isOnboarded) {
-                        broadcastCurrentPresence("", "", onlineNow)
+                    val me = repository.getOrCreateIdentity()
+                    if (me.isOnboarded && (onlineNow || lastPresenceBroadcastAtMs > 0L)) {
+                        broadcastCurrentPresence(
+                            type = me.activityType,
+                            detail = me.activityDetail,
+                            isOnline = onlineNow,
+                            force = true
+                        )
                     }
                 }
         }
@@ -187,25 +221,49 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppBackground() {
         _isAppForeground.value = false
+        val mediaSession = NexoNotificationListenerService.detectActiveMediaSession(getApplication())
         val playback = AudioPlaybackDetector.detectPlayback(getApplication())
-        _isMediaPlaying.value = playback.isPlaying
+        val keepOnline = mediaSession != null || playback.isPlaying
+        _isMediaPlaying.value = keepOnline
         viewModelScope.launch {
-            val me = identity.value
-            if (me?.isOnboarded == true) {
-                if (playback.isPlaying && me.autoDetectAudioActivity) {
+            val me = repository.getOrCreateIdentity()
+            if (me.isOnboarded) {
+                if (me.autoDetectAudioActivity && mediaSession != null) {
                     val encoded = ActivityType.encodeRichDetail(
-                        appName = playback.suggestedAppLabel,
-                        details = "",
-                        state = "",
-                        startedAt = playback.sessionStartedAt
+                        appName = mediaSession.appName,
+                        details = mediaSession.title,
+                        state = mediaSession.artist,
+                        startedAt = mediaSession.startedAt
                     )
-                    repository.setActivityStatus(playback.suggestedActivityType, encoded)
-                    broadcastCurrentPresence(playback.suggestedActivityType, encoded, true)
+                    lastActivityFromAutoAudio = true
+                    lastAutoDetectedDetail = encoded
+                    repository.setActivityStatus(mediaSession.activityType, encoded)
+                    broadcastCurrentPresence(mediaSession.activityType, encoded, isOnline = true, force = true)
+                } else if (me.autoDetectAudioActivity && playback.isPlaying) {
+                    val existingParts = ActivityType.parseRichDetail(me.activityDetail)
+                    val hasRicherExisting = me.activityType.isNotBlank() &&
+                        !isAutoAudioPlaceholder(me.activityDetail) &&
+                        existingParts.details.isNotBlank()
+                    if (hasRicherExisting) {
+                        broadcastCurrentPresence(me.activityType, me.activityDetail, isOnline = true, force = true)
+                    } else {
+                        val encoded = ActivityType.encodeRichDetail(
+                            appName = playback.suggestedAppLabel,
+                            details = "",
+                            state = "",
+                            startedAt = playback.sessionStartedAt
+                        )
+                        lastActivityFromAutoAudio = true
+                        lastAutoDetectedDetail = encoded
+                        repository.setActivityStatus(playback.suggestedActivityType, encoded)
+                        broadcastCurrentPresence(playback.suggestedActivityType, encoded, isOnline = true, force = true)
+                    }
                 } else {
                     broadcastCurrentPresence(
-                        type = if (me.shareActivityStatus) me.activityType else "",
-                        detail = if (me.shareActivityStatus) me.activityDetail else "",
-                        isOnline = playback.isPlaying
+                        type = me.activityType,
+                        detail = me.activityDetail,
+                        isOnline = keepOnline,
+                        force = true
                     )
                 }
             }
@@ -558,8 +616,11 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setActivityStatus(type: String, detail: String) {
         viewModelScope.launch {
+            if (type.isNotBlank() && !repository.getOrCreateIdentity().shareActivityStatus) {
+                repository.setShareActivityStatus(true)
+            }
             repository.setActivityStatus(type, detail)
-            broadcastCurrentPresence(type, detail)
+            broadcastCurrentPresence(type, detail, force = true)
             _feedbackMessage.value = if (type.isBlank()) {
                 "Statut d’activité effacé"
             } else {
@@ -591,20 +652,44 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun broadcastCurrentPresence(
         type: String,
         detail: String,
-        isOnline: Boolean = isSelfOnline.value
+        isOnline: Boolean = isSelfOnline.value,
+        force: Boolean = false,
+        explicitShareActivity: Boolean? = null
     ) {
-        val me = identity.value ?: return
-        val shareAct = me.shareActivityStatus
+        val me = repository.getOrCreateIdentity()
+        if (!me.isOnboarded) return
+        val shareAct = explicitShareActivity ?: me.shareActivityStatus
         val finalType = if (shareAct) type else ""
         val finalDetail = if (shareAct) detail else ""
-        federationManager.broadcastPresenceToApprovedPeers(finalType, finalDetail, isOnline)
+        val effectiveStatus = when {
+            !isOnline -> "offline"
+            me.discordUserId.isNotBlank() && me.discordStatus != "offline" -> me.discordStatus
+            else -> "online"
+        }
+        val signature = "$isOnline|$effectiveStatus|$finalType|$finalDetail"
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastPresenceBroadcastAtMs
+        if (!force && signature == lastPresenceSignature) {
+            if ((!isOnline && finalType.isBlank()) || elapsed < 60_000L) {
+                return
+            }
+        }
+        lastPresenceSignature = signature
+        lastPresenceBroadcastAtMs = now
+        federationManager.broadcastPresenceToApprovedPeers(
+            activityType = finalType,
+            activityDetail = finalDetail,
+            isOnline = isOnline,
+            presenceStatus = effectiveStatus
+        )
         broadcastP2pControl(
             JSONObject().apply {
                 put("ctrl", "presence")
                 put("online", isOnline)
+                put("status", effectiveStatus)
                 put("activityType", finalType)
                 put("activityDetail", finalDetail)
-                put("ts", System.currentTimeMillis())
+                put("ts", now)
             }
         )
     }
@@ -612,22 +697,16 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
     fun setShareActivityStatus(enabled: Boolean) {
         viewModelScope.launch {
             repository.setShareActivityStatus(enabled)
-            val me = identity.value
-            val type = if (enabled) (me?.activityType ?: "") else ""
-            val detail = if (enabled) (me?.activityDetail ?: "") else ""
-            val onlineNow = isSelfOnline.value
-            federationManager.broadcastPresenceToApprovedPeers(type, detail, onlineNow)
-            broadcastP2pControl(
-                JSONObject().apply {
-                    put("ctrl", "presence")
-                    put("online", onlineNow)
-                    put("activityType", type)
-                    put("activityDetail", detail)
-                    put("ts", System.currentTimeMillis())
-                }
+            val me = repository.getOrCreateIdentity()
+            broadcastCurrentPresence(
+                type = me.activityType,
+                detail = me.activityDetail,
+                isOnline = isSelfOnline.value,
+                force = true,
+                explicitShareActivity = enabled
             )
             federationManager.publishCloudVault()
-            _feedbackMessage.value = if (enabled) "Statut d’activité activé" else "Statut d’activité désactivé"
+            _feedbackMessage.value = if (enabled) "Statut d’activité visible par tes amis" else "Statut d’activité masqué pour tes amis"
         }
     }
 
@@ -641,84 +720,303 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.setAutoDetectAudioActivity(enabled)
             if (enabled) {
+                if (!repository.getOrCreateIdentity().shareActivityStatus) {
+                    repository.setShareActivityStatus(true)
+                }
                 refreshDiscordAndAudioActivity(showNotice = true)
-            } else if (isAutoAudioPlaceholder(identity.value?.activityDetail.orEmpty())) {
-                repository.setActivityStatus(ActivityType.NONE, "")
-                broadcastCurrentPresence(ActivityType.NONE, "")
+            } else {
+                val curDetail = repository.getOrCreateIdentity().activityDetail
+                if (isAutoAudioPlaceholder(curDetail) ||
+                    (lastActivityFromAutoAudio && curDetail == lastAutoDetectedDetail)
+                ) {
+                    lastActivityFromAutoAudio = false
+                    lastAutoDetectedDetail = ""
+                    repository.setActivityStatus(ActivityType.NONE, "")
+                    broadcastCurrentPresence(ActivityType.NONE, "", force = true)
+                }
             }
             _feedbackMessage.value = if (enabled) {
-                "Détection média Kizzy activée"
+                "Détection automatique média & jeux activée"
             } else {
-                "Détection média désactivée"
+                "Détection automatique désactivée"
             }
         }
     }
 
-    fun refreshDiscordAndAudioActivity(showNotice: Boolean = false) {
+    fun refreshDiscordAndAudioActivity(
+        showNotice: Boolean = false,
+        explicitDiscordUserId: String? = null,
+        explicitDiscordUsername: String? = null,
+        explicitDiscordAccessToken: String? = null
+    ) {
         viewModelScope.launch {
             val me = identity.value ?: return@launch
+            val discordId = explicitDiscordUserId?.takeIf { it.isNotBlank() } ?: me.discordUserId
+            val discordToken = explicitDiscordAccessToken ?: me.discordAccessToken
+            val discordHandle = explicitDiscordUsername?.takeIf { it.isNotBlank() } ?: me.discordUsername
+
             var updatedType: String? = null
             var updatedDetail: String? = null
             val playback = AudioPlaybackDetector.detectPlayback(getApplication())
             _isMediaPlaying.value = playback.isPlaying
 
-            if (me.discordUserId.isNotBlank()) {
-                val res = DiscordClient.fetchLanyardPresence(me.discordUserId)
+            if (discordId.isNotBlank()) {
+                if (showNotice) {
+                    _discordSyncState.value = _discordSyncState.value.copy(isSyncing = true)
+                }
+                val res = DiscordClient.fetchLanyardPresence(discordId)
                 res.onSuccess { (profile, presence) ->
                     repository.setDiscordAccount(
                         userId = profile.userId,
-                        username = profile.username,
-                        accessToken = me.discordAccessToken,
+                        username = profile.username.ifBlank { discordHandle },
+                        accessToken = discordToken,
                         status = presence.discordStatus
+                    )
+                    val statusLabel = DiscordClient.formatStatusLabel(presence.discordStatus)
+                    _discordSyncState.value = DiscordSyncUiState(
+                        isSyncing = false,
+                        isSyncedWithLanyard = true,
+                        needsLanyardJoin = false,
+                        statusMessage = if (presence.activityType.isNotBlank()) {
+                            "Discord ($statusLabel) • ${ActivityType.formatDisplay(presence.activityType, presence.activityDetail)}"
+                        } else {
+                            "Discord ($statusLabel) • Aucune activité en cours"
+                        }
                     )
                     if (presence.activityType.isNotBlank()) {
                         updatedType = presence.activityType
                         updatedDetail = presence.activityDetail
+                        lastActivityFromDiscord = true
                         if (ActivityType.isMediaActivity(presence.activityType) &&
                             presence.discordStatus != "offline"
                         ) {
                             _isMediaPlaying.value = true
                         }
+                    } else if (lastActivityFromDiscord) {
+                        updatedType = ActivityType.NONE
+                        updatedDetail = ""
+                        lastActivityFromDiscord = false
+                    } else if (showNotice) {
+                        _feedbackMessage.value = "Statut Discord synchronisé : $statusLabel"
+                    }
+                }.onFailure {
+                    _discordSyncState.value = DiscordSyncUiState(
+                        isSyncing = false,
+                        isSyncedWithLanyard = false,
+                        needsLanyardJoin = true,
+                        statusMessage = "Rejoins discord.gg/lanyard avec ce compte Discord pour synchroniser ton statut en direct."
+                    )
+                    if (showNotice) {
+                        val label = discordHandle.ifBlank { discordId }
+                        _feedbackMessage.value = "Discord relié (@$label). Rejoins discord.gg/lanyard pour afficher ton statut en direct."
                     }
                 }
             }
 
             if (updatedType == null && me.autoDetectAudioActivity) {
-                if (playback.isPlaying) {
-                    val existingParts = ActivityType.parseRichDetail(me.activityDetail)
-                    val hasManual = !isAutoAudioPlaceholder(me.activityDetail) &&
-                        (existingParts.details.isNotBlank() || existingParts.appName.isNotBlank())
-                    updatedType = if (hasManual && me.activityType.isNotBlank()) me.activityType else playback.suggestedActivityType
-                    updatedDetail = if (hasManual) {
-                        me.activityDetail
+                val mediaSession = NexoNotificationListenerService.detectActiveMediaSession(getApplication())
+                val existingParts = ActivityType.parseRichDetail(me.activityDetail)
+                val wasAuto = isAutoAudioPlaceholder(me.activityDetail) ||
+                    (lastActivityFromAutoAudio && me.activityDetail == lastAutoDetectedDetail)
+                val hasManual = !wasAuto &&
+                    me.activityType.isNotBlank() &&
+                    (existingParts.details.isNotBlank() || existingParts.appName.isNotBlank())
+
+                if (mediaSession != null) {
+                    _isMediaPlaying.value = true
+                    if (hasManual) {
+                        updatedType = me.activityType
+                        updatedDetail = me.activityDetail
                     } else {
-                        ActivityType.encodeRichDetail(
+                        updatedType = mediaSession.activityType
+                        updatedDetail = ActivityType.encodeRichDetail(
+                            appName = mediaSession.appName,
+                            details = mediaSession.title,
+                            state = mediaSession.artist,
+                            startedAt = mediaSession.startedAt
+                        )
+                        lastActivityFromAutoAudio = true
+                        lastAutoDetectedDetail = updatedDetail.orEmpty()
+                    }
+                } else if (playback.isPlaying) {
+                    if (hasManual) {
+                        updatedType = me.activityType
+                        updatedDetail = me.activityDetail
+                    } else {
+                        updatedType = playback.suggestedActivityType
+                        updatedDetail = ActivityType.encodeRichDetail(
                             appName = playback.suggestedAppLabel,
                             details = "",
                             state = "",
                             startedAt = playback.sessionStartedAt
                         )
+                        lastActivityFromAutoAudio = true
+                        lastAutoDetectedDetail = updatedDetail.orEmpty()
                     }
-                } else if (isAutoAudioPlaceholder(me.activityDetail)) {
+                } else if (wasAuto) {
                     updatedType = ActivityType.NONE
                     updatedDetail = ""
+                    lastActivityFromAutoAudio = false
+                    lastAutoDetectedDetail = ""
                 }
             }
 
+            val currentMe = repository.getOrCreateIdentity()
             if (updatedType != null &&
-                (updatedType != me.activityType || (updatedDetail ?: "") != me.activityDetail)
+                (updatedType != currentMe.activityType || (updatedDetail ?: "") != currentMe.activityDetail)
             ) {
                 repository.setActivityStatus(updatedType!!, updatedDetail.orEmpty())
-                broadcastCurrentPresence(updatedType!!, updatedDetail.orEmpty())
+                broadcastCurrentPresence(updatedType!!, updatedDetail.orEmpty(), force = true)
                 if (showNotice) {
                     _feedbackMessage.value = if (updatedType!!.isBlank()) {
-                        "Aucune lecture en cours"
+                        "Statut Discord mis à jour (aucune activité en cours)"
                     } else {
                         "Activité Rich Presence synchronisée"
                     }
                 }
+            } else if (currentMe.isOnboarded &&
+                (isSelfOnline.value || (currentMe.shareActivityStatus && currentMe.activityType.isNotBlank()))
+            ) {
+                broadcastCurrentPresence(currentMe.activityType, currentMe.activityDetail, force = showNotice)
             }
         }
+    }
+
+    fun prepareDiscordWebViewOAuth(): String? {
+        discordOAuthJob?.cancel()
+        DiscordClient.closeLoopbackServer()
+        val verifier = DiscordClient.generateCodeVerifier()
+        val challenge = DiscordClient.computeCodeChallenge(verifier)
+        val state = DiscordClient.generateState()
+        val authUrl = DiscordClient.buildAuthorizeUrl(
+            codeChallenge = challenge,
+            state = state
+        )
+        if (authUrl == null) {
+            _feedbackMessage.value = "DISCORD_CLIENT_ID non configuré"
+            return null
+        }
+        pendingDiscordVerifier = verifier
+        pendingDiscordState = state
+        return authUrl
+    }
+
+    fun completeDiscordWebViewOAuth(redirectUrl: String) {
+        val uri = android.net.Uri.parse(redirectUrl)
+        val err = uri.getQueryParameter("error")
+        val errDesc = uri.getQueryParameter("error_description")
+        if (!err.isNullOrBlank()) {
+            _feedbackMessage.value = "Erreur Discord : ${errDesc?.ifBlank { err } ?: err}"
+            return
+        }
+        val state = uri.getQueryParameter("state").orEmpty()
+        if (pendingDiscordState.isBlank() || state != pendingDiscordState) {
+            _feedbackMessage.value = "Erreur Discord : état OAuth invalide"
+            return
+        }
+        val code = uri.getQueryParameter("code").orEmpty()
+        if (code.isBlank()) {
+            val fragment = uri.fragment.orEmpty()
+            if (fragment.contains("access_token=")) {
+                handleDiscordOAuthFragment(fragment)
+            } else {
+                _feedbackMessage.value = "Code d'autorisation Discord manquant"
+            }
+            return
+        }
+        val verifier = pendingDiscordVerifier
+        pendingDiscordVerifier = ""
+        pendingDiscordState = ""
+        discordOAuthJob?.cancel()
+        discordOAuthJob = viewModelScope.launch {
+            _feedbackMessage.value = "Finalisation de la connexion Discord..."
+            val token = DiscordClient.exchangeCodeForToken(code, verifier).getOrElse { ex ->
+                _feedbackMessage.value = "Erreur jeton Discord : ${ex.localizedMessage ?: "échange impossible"}"
+                return@launch
+            }
+            val res = DiscordClient.fetchAuthenticatedUser(token)
+            res.onSuccess { profile ->
+                if (!repository.getOrCreateIdentity().shareActivityStatus) {
+                    repository.setShareActivityStatus(true)
+                }
+                repository.setDiscordAccount(
+                    userId = profile.userId,
+                    username = profile.username,
+                    accessToken = token,
+                    status = "online"
+                )
+                _feedbackMessage.value = "Discord connecté : ${profile.displayName}"
+                refreshDiscordAndAudioActivity(
+                    showNotice = true,
+                    explicitDiscordUserId = profile.userId,
+                    explicitDiscordUsername = profile.username,
+                    explicitDiscordAccessToken = token
+                )
+            }.onFailure { ex ->
+                _feedbackMessage.value = "Erreur Discord : ${ex.localizedMessage ?: "connexion impossible"}"
+            }
+        }
+    }
+
+    fun startDiscordOAuth(onAuthorizeUrl: (String) -> Unit) {
+        discordOAuthJob?.cancel()
+        DiscordClient.closeLoopbackServer()
+        val verifier = DiscordClient.generateCodeVerifier()
+        val challenge = DiscordClient.computeCodeChallenge(verifier)
+        val state = DiscordClient.generateState()
+        val authUrl = DiscordClient.buildAuthorizeUrl(
+            codeChallenge = challenge,
+            state = state
+        )
+        if (authUrl == null) {
+            _feedbackMessage.value = "DISCORD_CLIENT_ID non configuré"
+            return
+        }
+        discordOAuthJob = viewModelScope.launch {
+            val serverResult = withContext(Dispatchers.IO) {
+                runCatching { DiscordClient.openLoopbackServer() }
+            }
+            val server = serverResult.getOrElse { err ->
+                _feedbackMessage.value = "Impossible de démarrer le retour Discord : ${err.localizedMessage ?: "port occupé"}"
+                return@launch
+            }
+            onAuthorizeUrl(authUrl)
+
+            val code = DiscordClient.awaitLoopbackCode(server, state).getOrElse { err ->
+                _feedbackMessage.value = "Erreur Discord : ${err.localizedMessage ?: "autorisation annulée"}"
+                return@launch
+            }
+            val token = DiscordClient.exchangeCodeForToken(code, verifier).getOrElse { err ->
+                _feedbackMessage.value = "Erreur jeton Discord : ${err.localizedMessage ?: "échange impossible"}"
+                return@launch
+            }
+            val res = DiscordClient.fetchAuthenticatedUser(token)
+            res.onSuccess { profile ->
+                if (!repository.getOrCreateIdentity().shareActivityStatus) {
+                    repository.setShareActivityStatus(true)
+                }
+                repository.setDiscordAccount(
+                    userId = profile.userId,
+                    username = profile.username,
+                    accessToken = token,
+                    status = "online"
+                )
+                _feedbackMessage.value = "Discord connecté : ${profile.displayName}"
+                refreshDiscordAndAudioActivity(
+                    showNotice = true,
+                    explicitDiscordUserId = profile.userId,
+                    explicitDiscordUsername = profile.username,
+                    explicitDiscordAccessToken = token
+                )
+            }.onFailure { err ->
+                _feedbackMessage.value = "Erreur Discord : ${err.localizedMessage ?: "connexion impossible"}"
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        DiscordClient.closeLoopbackServer()
     }
 
     fun handleDiscordOAuthFragment(fragment: String) {
@@ -744,12 +1042,46 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectDiscordByUserId(userId: String) {
-        val clean = userId.trim()
+    fun connectDiscordByUserId(userIdOrUsername: String) {
+        val clean = userIdOrUsername.trim().removePrefix("@").trim()
         if (clean.isBlank()) return
+        if (!clean.matches(Regex("^\\d{15,22}$"))) {
+            if (clean.length < 2 || clean.length > 32) {
+                _feedbackMessage.value = "Nom d'utilisateur ou ID Discord invalide"
+                return
+            }
+            viewModelScope.launch {
+                if (!repository.getOrCreateIdentity().shareActivityStatus) {
+                    repository.setShareActivityStatus(true)
+                }
+                val existingId = repository.getOrCreateIdentity().discordUserId
+                repository.setDiscordAccount(
+                    userId = existingId,
+                    username = clean,
+                    accessToken = "",
+                    status = "online"
+                )
+                val cur = repository.getOrCreateIdentity()
+                broadcastCurrentPresence(cur.activityType, cur.activityDetail, force = true)
+                _discordSyncState.value = DiscordSyncUiState(
+                    isSyncing = false,
+                    isSyncedWithLanyard = false,
+                    needsLanyardJoin = true,
+                    statusMessage = "Pseudo @$clean relié • Ajoute ton ID Discord et rejoins Lanyard pour le statut en direct"
+                )
+                _feedbackMessage.value = "Discord relié : @$clean"
+                if (existingId.isNotBlank()) {
+                    refreshDiscordAndAudioActivity(showNotice = true)
+                }
+            }
+            return
+        }
         viewModelScope.launch {
             val res = DiscordClient.fetchLanyardPresence(clean)
             res.onSuccess { (profile, presence) ->
+                if (!repository.getOrCreateIdentity().shareActivityStatus) {
+                    repository.setShareActivityStatus(true)
+                }
                 repository.setDiscordAccount(
                     userId = profile.userId,
                     username = profile.username,
@@ -758,21 +1090,37 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (presence.activityType.isNotBlank()) {
                     repository.setActivityStatus(presence.activityType, presence.activityDetail)
-                    broadcastCurrentPresence(presence.activityType, presence.activityDetail)
+                    broadcastCurrentPresence(presence.activityType, presence.activityDetail, force = true)
+                } else {
+                    val cur = repository.getOrCreateIdentity()
+                    broadcastCurrentPresence(cur.activityType, cur.activityDetail, force = true)
                 }
                 _feedbackMessage.value = "Discord relié : @${profile.username}"
-            }.onFailure { err ->
-                if (clean.matches(Regex("^\\d{15,22}$"))) {
-                    repository.setDiscordAccount(
-                        userId = clean,
-                        username = "ID $clean",
-                        accessToken = "",
-                        status = "online"
-                    )
-                    _feedbackMessage.value = "ID Discord enregistré (synchro auto si ton profil est public sur Lanyard)"
-                } else {
-                    _feedbackMessage.value = err.message ?: "Identifiant Discord invalide"
-                }
+                _discordSyncState.value = DiscordSyncUiState(
+                    isSyncing = false,
+                    isSyncedWithLanyard = true,
+                    needsLanyardJoin = false,
+                    statusMessage = if (presence.activityType.isNotBlank()) {
+                        "Discord (${DiscordClient.formatStatusLabel(presence.discordStatus)}) • ${ActivityType.formatShortTitle(presence.activityType, presence.activityDetail)}"
+                    } else {
+                        "Discord (${DiscordClient.formatStatusLabel(presence.discordStatus)})"
+                    }
+                )
+            }.onFailure {
+                val prevUsername = repository.getOrCreateIdentity().discordUsername
+                repository.setDiscordAccount(
+                    userId = clean,
+                    username = prevUsername.ifBlank { "ID $clean" },
+                    accessToken = "",
+                    status = "online"
+                )
+                _discordSyncState.value = DiscordSyncUiState(
+                    isSyncing = false,
+                    isSyncedWithLanyard = false,
+                    needsLanyardJoin = true,
+                    statusMessage = "Rejoins discord.gg/lanyard avec ce compte Discord pour synchroniser ton statut en direct."
+                )
+                _feedbackMessage.value = "ID Discord enregistré (rejoins discord.gg/lanyard pour le statut en direct)"
             }
         }
     }
@@ -780,6 +1128,8 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectDiscord() {
         viewModelScope.launch {
             repository.clearDiscordAccount()
+            lastActivityFromDiscord = false
+            _discordSyncState.value = DiscordSyncUiState()
             _feedbackMessage.value = "Compte Discord déconnecté"
         }
     }
@@ -1544,7 +1894,7 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                 sourceType = if (hasServers) PostSourceType.NOSTR else PostSourceType.P2P,
                 targetAudiencePeers = targetPeers
             )
-            p2pEngine.syncWithAllPeers()
+            p2pEngine.triggerSyncNow()
             val srvCount = if (hasServers) {
                 federationManager.publishPrivatePostToServers(
                     postId = post.id,
@@ -1593,7 +1943,7 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                 sourceType = if (hasServers) PostSourceType.NOSTR else PostSourceType.P2P,
                 targetAudiencePeers = targetPeers
             )
-            p2pEngine.syncWithAllPeers()
+            p2pEngine.triggerSyncNow()
             val srvCount = if (hasServers) {
                 federationManager.publishPrivatePostToServers(
                     postId = post.id,

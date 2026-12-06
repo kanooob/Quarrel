@@ -141,13 +141,27 @@ object ActivityType {
         }
     }
 
-    fun formatDisplay(
+    fun formatShortTitle(type: String, rawDetail: String): String {
+        if (type.isBlank()) return ""
+        val parsed = parseRichDetail(rawDetail)
+        val app = parsed.appName.trim()
+        val isGenericApp = app in setOf("Lecteur audio", "Lecteur vidéo", "Jeu mobile", "Lecteur média")
+        return when {
+            app.isNotBlank() && !isGenericApp -> app
+            parsed.details.isNotBlank() -> parsed.details
+            app.isNotBlank() -> app
+            parsed.state.isNotBlank() -> parsed.state
+            else -> label(type)
+        }
+    }
+
+    fun formatHeadline(
         type: String,
         rawDetail: String,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        includeElapsed: Boolean = true
     ): String {
         if (type.isBlank()) return ""
-        val e = emoji(type)
         val v = verb(type)
         val parsed = parseRichDetail(rawDetail)
         val headline = buildString {
@@ -163,12 +177,19 @@ object ActivityType {
                 append(" (").append(parsed.state).append(")")
             }
         }
-        val elapsed = formatElapsed(parsed.startedAt, nowMillis)
-        return if (elapsed.isNotBlank()) {
-            "$e $headline • $elapsed"
-        } else {
-            "$e $headline"
-        }
+        val elapsed = if (includeElapsed) formatElapsed(parsed.startedAt, nowMillis) else ""
+        return if (elapsed.isNotBlank()) "$headline • $elapsed" else headline
+    }
+
+    fun formatDisplay(
+        type: String,
+        rawDetail: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): String {
+        if (type.isBlank()) return ""
+        val e = emoji(type)
+        val headline = formatHeadline(type, rawDetail, nowMillis, includeElapsed = true)
+        return if (e.isNotBlank()) "$e $headline" else headline
     }
 
     private fun sanitizeField(value: String, maxLen: Int): String =
@@ -183,6 +204,7 @@ data class PeerEntity(
     val lastHost: String = "",
     val lastPort: Int = 0,
     val isOnline: Boolean = false,
+    val presenceStatus: String = "",
     val lastSeenAt: Long = 0L,
     val lastFeedSyncAt: Long = 0L,
     val addedAt: Long = System.currentTimeMillis(),

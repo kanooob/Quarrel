@@ -139,7 +139,7 @@ fun FeedScreen(
     var pendingP2pPeerToDismiss by remember { mutableStateOf<PeerInvitePayload?>(null) }
     var manualRefreshPending by remember { mutableStateOf(false) }
 
-    val showActivity = identity?.shareActivityStatus ?: true
+    val showActivity = true
     val isSyncing = p2pStatus.isSyncing || federationSyncState.isSyncing
     val isRefreshing = manualRefreshPending
 
@@ -249,7 +249,7 @@ fun FeedScreen(
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
-                                    .widthIn(min = 70.dp, max = 94.dp)
+                                    .widthIn(min = 72.dp, max = 104.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable { onOpenPeerProfile(friend) }
                                     .padding(horizontal = 4.dp, vertical = 4.dp)
@@ -260,6 +260,7 @@ fun FeedScreen(
                                     peerId = friend.peerId,
                                     size = 56.dp,
                                     isOnline = friend.isOnline,
+                                    presenceStatus = friend.presenceStatus.ifBlank { if (friend.isOnline) "online" else "offline" },
                                     avatarPath = friend.avatarPath
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -272,20 +273,12 @@ fun FeedScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 if (showActivity && friend.activityType.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = SnapBlue.copy(alpha = 0.14f)
-                                    ) {
-                                        Text(
-                                            text = ActivityType.formatDisplay(friend.activityType, friend.activityDetail),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = SnapBlue,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                        )
-                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    ActivityStatusPill(
+                                        activityType = friend.activityType,
+                                        activityDetail = friend.activityDetail,
+                                        compact = true
+                                    )
                                 }
                             }
                         }
@@ -872,6 +865,7 @@ private fun FeedPostCard(
                             peerId = post.authorId,
                             size = 40.dp,
                             isOnline = if (isMine) isSelfOnline else peer?.isOnline,
+                            presenceStatus = if (isMine) null else peer?.let { it.presenceStatus.ifBlank { if (it.isOnline) "online" else "offline" } },
                             avatarPath = if (isMine) myAvatarPath else peer?.avatarPath,
                             onClick = onAvatarClick
                         )

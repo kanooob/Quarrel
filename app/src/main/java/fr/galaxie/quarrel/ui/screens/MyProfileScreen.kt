@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -39,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -47,7 +49,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import fr.galaxie.quarrel.R
 import fr.galaxie.quarrel.data.identity.LocalIdentity
-import fr.galaxie.quarrel.ui.components.ActivityStatusPill
+import fr.galaxie.quarrel.federation.DiscordClient
+import fr.galaxie.quarrel.ui.components.ActivityRichCard
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
 import fr.galaxie.quarrel.ui.theme.OlivePrimaryLight
@@ -341,6 +344,7 @@ fun MyProfileScreen(
             }
 
             item(key = "activity_summary_card") {
+                val hasDiscordLinked = identity.discordUserId.isNotBlank() || identity.discordUsername.isNotBlank()
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -362,18 +366,53 @@ fun MyProfileScreen(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
-                            if (identity.activityType.isNotBlank()) {
-                                ActivityStatusPill(
-                                    activityType = identity.activityType,
-                                    activityDetail = identity.activityDetail
-                                )
+                            if (hasDiscordLinked) {
+                                val badgeText = if (identity.discordUserId.isNotBlank()) {
+                                    "Discord • ${DiscordClient.formatStatusLabel(identity.discordStatus)}"
+                                } else {
+                                    "@${identity.discordUsername}"
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = Color(0xFF5865F2).copy(alpha = 0.16f)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SportsEsports,
+                                            contentDescription = null,
+                                            tint = Color(0xFF7983F5),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = badgeText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFF9AA3FF),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
+                        }
+
+                        if (identity.activityType.isNotBlank()) {
+                            ActivityRichCard(
+                                activityType = identity.activityType,
+                                activityDetail = identity.activityDetail
+                            )
                         }
 
                         Text(
                             text = when {
                                 identity.discordUserId.isNotBlank() ->
-                                    "Discord relié (@${identity.discordUsername.ifBlank { identity.discordUserId }}) • Configure ton statut dans Paramètres."
+                                    "Discord relié (@${identity.discordUsername.ifBlank { identity.discordUserId }}) • ${DiscordClient.formatStatusLabel(identity.discordStatus)}. Gère la synchro dans Paramètres."
+                                identity.discordUsername.isNotBlank() ->
+                                    "Pseudo Discord @${identity.discordUsername} enregistré. Ajoute ton ID Discord et rejoins Lanyard dans Paramètres pour la synchro en direct."
                                 identity.autoDetectAudioActivity ->
                                     "Détection automatique média & jeux activée."
                                 else ->

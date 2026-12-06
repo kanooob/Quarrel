@@ -133,7 +133,7 @@ class NostrRelayClient(
                     put(JSONObject().apply {
                         put("kinds", JSONArray(listOf(1059)))
                         put("#p", JSONArray(listOf(myPubHex)))
-                        put("limit", 500)
+                        put("limit", 1000)
                     })
                 }
                 val reqIn = JSONArray().apply {

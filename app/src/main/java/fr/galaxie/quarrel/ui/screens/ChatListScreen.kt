@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -66,11 +68,14 @@ import fr.galaxie.quarrel.data.local.DeliveryStatus
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.data.repository.NexoRepository
+import fr.galaxie.quarrel.federation.DiscordClient
 import fr.galaxie.quarrel.p2p.P2pStatus
 import fr.galaxie.quarrel.p2p.PeerInvitePayload
+import fr.galaxie.quarrel.ui.components.ActivityCustomIcon
 import fr.galaxie.quarrel.ui.components.DiscreetServerStatusBadge
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.StreakBadge
+import fr.galaxie.quarrel.ui.components.activityAccentColor
 import fr.galaxie.quarrel.ui.components.effectiveStreakCount
 import fr.galaxie.quarrel.ui.components.formatElapsedSince
 import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
@@ -195,14 +200,51 @@ fun ChatListScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (showActivityStatus && identity != null && identity.activityType.isNotBlank()) {
-                                    Text(
-                                        text = ActivityType.formatDisplay(identity.activityType, identity.activityDetail),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = SnapBlue,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                if (identity != null && identity.activityType.isNotBlank()) {
+                                    val accent = activityAccentColor(identity.activityType)
+                                    val headline = ActivityType.formatHeadline(identity.activityType, identity.activityDetail)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        ActivityCustomIcon(
+                                            activityType = identity.activityType,
+                                            size = 13.dp,
+                                            tint = accent
+                                        )
+                                        Text(
+                                            text = if (showActivityStatus) headline else "$headline (masqué)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                } else if (identity != null && (identity.discordUserId.isNotBlank() || identity.discordUsername.isNotBlank())) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SportsEsports,
+                                            contentDescription = null,
+                                            tint = Color(0xFF7983F5),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = if (identity.discordUserId.isNotBlank()) {
+                                                "Discord • ${DiscordClient.formatStatusLabel(identity.discordStatus)}"
+                                            } else {
+                                                "Discord • @${identity.discordUsername}"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFF7983F5),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -401,7 +443,7 @@ fun ChatListScreen(
                             latestMessage = latest,
                             todayDay = todayDay,
                             showStreaks = showStreaksAndScore,
-                            showActivity = showActivityStatus,
+                            showActivity = true,
                             onClick = { onSelectPeer(peer.peerId) },
                             onAvatarClick = { onOpenPeerProfile(peer) },
                             onQuickCamera = if (onQuickCameraForPeer != null) {
@@ -452,6 +494,7 @@ private fun ChatPeerRowCard(
                 peerId = peer.peerId,
                 size = 42.dp,
                 isOnline = if (peer.isGroup) null else peer.isOnline,
+                presenceStatus = if (peer.isGroup) null else peer.presenceStatus.ifBlank { if (peer.isOnline) "online" else "offline" },
                 avatarPath = peer.avatarPath,
                 isGroup = peer.isGroup,
                 onClick = onAvatarClick
@@ -480,14 +523,26 @@ private fun ChatPeerRowCard(
                             isExpiringSoon = expiringStreak
                         )
                     }
-                    if (showActivity && !peer.isGroup && peer.activityType.isNotBlank()) {
+                }
+
+                if (showActivity && !peer.isGroup && peer.activityType.isNotBlank()) {
+                    val accent = activityAccentColor(peer.activityType)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        ActivityCustomIcon(
+                            activityType = peer.activityType,
+                            size = 13.dp,
+                            tint = accent
+                        )
                         Text(
-                            text = "• ${ActivityType.formatDisplay(peer.activityType, peer.activityDetail)}",
+                            text = ActivityType.formatHeadline(peer.activityType, peer.activityDetail),
                             style = MaterialTheme.typography.labelSmall,
-                            color = SnapBlue,
+                            fontWeight = FontWeight.Medium,
+                            color = accent,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

@@ -144,6 +144,8 @@ class P2pEngine(
                 val senderName = request.optString("senderName", "")
                 val senderPub = request.optString("senderPubKey", "")
                 val senderPort = request.optInt("senderPort", 0)
+                val senderNostrPubHex = request.optString("senderNostrPubHex", "").trim().lowercase()
+                val senderHandle = request.optString("senderHandle", "").trim()
                 val remoteHost = s.inetAddress?.hostAddress ?: ""
 
                 if (senderId.isNotBlank() && senderId != myPeerId) {
@@ -154,6 +156,9 @@ class P2pEngine(
                         val effectivePort = if (senderPort > 0) senderPort else existing.lastPort
                         val effectiveHost = remoteHost.ifBlank { existing.lastHost }
                         repository.updatePeerEndpoint(senderId, effectiveHost, effectivePort, true)
+                        if (senderNostrPubHex.length == 64 || senderHandle.isNotBlank()) {
+                            repository.linkPeerNostrIdentity(senderId, senderNostrPubHex, senderHandle)
+                        }
                     } else if (existing == null && senderPub.isNotBlank()) {
                         addPendingPeerRequest(
                             PeerInvitePayload(
@@ -161,7 +166,8 @@ class P2pEngine(
                                 displayName = senderName.ifBlank { "Pair $senderId" },
                                 publicKeyBase64 = senderPub,
                                 host = remoteHost,
-                                port = senderPort
+                                port = senderPort,
+                                nostrPubHex = senderNostrPubHex
                             )
                         )
                     }
@@ -176,6 +182,12 @@ class P2pEngine(
                             put("senderName", me.displayName)
                             put("senderPubKey", me.publicKeyBase64)
                             put("senderPort", _status.value.listenPort)
+                            if (me.nostrPublicKeyHex.isNotBlank()) {
+                                put("senderNostrPubHex", me.nostrPublicKeyHex.lowercase())
+                            }
+                            if (me.handle.isNotBlank()) {
+                                put("senderHandle", me.handle)
+                            }
                         }
                         writer.write(ack.toString())
                         writer.newLine()
@@ -459,6 +471,12 @@ class P2pEngine(
                     put("senderName", me.displayName)
                     put("senderPubKey", me.publicKeyBase64)
                     put("senderPort", _status.value.listenPort)
+                    if (me.nostrPublicKeyHex.isNotBlank()) {
+                        put("senderNostrPubHex", me.nostrPublicKeyHex.lowercase())
+                    }
+                    if (me.handle.isNotBlank()) {
+                        put("senderHandle", me.handle)
+                    }
                 }
                 writer.write(hello.toString())
                 writer.newLine()
@@ -468,6 +486,11 @@ class P2pEngine(
                     val reply = JSONObject(line)
                     if (reply.optString("type") == "HELLO_ACK") {
                         repository.updatePeerEndpoint(peer.peerId, peer.lastHost, peer.lastPort, true)
+                        val ackHex = reply.optString("senderNostrPubHex", "").trim().lowercase()
+                        val ackHandle = reply.optString("senderHandle", "").trim()
+                        if (ackHex.length == 64 || ackHandle.isNotBlank()) {
+                            repository.linkPeerNostrIdentity(peer.peerId, ackHex, ackHandle)
+                        }
                     }
                 }
             }
@@ -489,6 +512,12 @@ class P2pEngine(
                     put("senderName", me.displayName)
                     put("senderPubKey", me.publicKeyBase64)
                     put("senderPort", _status.value.listenPort)
+                    if (me.nostrPublicKeyHex.isNotBlank()) {
+                        put("senderNostrPubHex", me.nostrPublicKeyHex.lowercase())
+                    }
+                    if (me.handle.isNotBlank()) {
+                        put("senderHandle", me.handle)
+                    }
                     put("packetId", packet.packetId)
                     put("packetKind", packet.packetKind)
                     put("ivBase64", packet.ivBase64)
@@ -537,6 +566,12 @@ class P2pEngine(
                     put("senderName", me.displayName)
                     put("senderPubKey", me.publicKeyBase64)
                     put("senderPort", _status.value.listenPort)
+                    if (me.nostrPublicKeyHex.isNotBlank()) {
+                        put("senderNostrPubHex", me.nostrPublicKeyHex.lowercase())
+                    }
+                    if (me.handle.isNotBlank()) {
+                        put("senderHandle", me.handle)
+                    }
                     put("sinceFeedTimestamp", peer.lastFeedSyncAt)
                     put("knownPostIds", JSONArray(knownPostIds))
                 }
