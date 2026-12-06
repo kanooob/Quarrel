@@ -379,14 +379,14 @@ class P2pEngine(
         caption: String,
         imageBytes: ByteArray?,
         filterName: String?,
-        targetAudiencePeer: PeerEntity? = null
+        targetAudiencePeers: List<PeerEntity> = emptyList()
     ) {
         withContext(Dispatchers.IO) {
             val (_, packets) = repository.createLocalOrP2pFeedPost(
                 caption = caption,
                 imageBytes = imageBytes,
                 filterName = filterName,
-                targetAudiencePeer = targetAudiencePeer
+                targetAudiencePeers = targetAudiencePeers
             )
             var deliveredCount = 0
             for (packet in packets) {

@@ -57,8 +57,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import fr.galaxie.quarrel.R
 import fr.galaxie.quarrel.data.local.ActivityType
+import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.data.local.ServerStatus
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.p2p.P2pStatus
 import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
@@ -270,22 +272,54 @@ fun PeerAvatar(
     }
 }
 
+fun effectiveStreakCount(
+    streakCount: Int,
+    streakUpdatedDay: Long,
+    todayDay: Long = NexoRepository.epochDayLocal(System.currentTimeMillis())
+): Int {
+    if (streakCount <= 0 || streakUpdatedDay <= 0L) return 0
+    return if (todayDay - streakUpdatedDay > 1L) 0 else streakCount
+}
+
+fun effectiveStreakCount(
+    peer: PeerEntity,
+    todayDay: Long = NexoRepository.epochDayLocal(System.currentTimeMillis())
+): Int = effectiveStreakCount(peer.streakCount, peer.streakUpdatedDay, todayDay)
+
+fun isStreakExpiringSoon(
+    streakCount: Int,
+    streakUpdatedDay: Long,
+    lastMySnapDay: Long,
+    todayDay: Long = NexoRepository.epochDayLocal(System.currentTimeMillis())
+): Boolean {
+    val active = effectiveStreakCount(streakCount, streakUpdatedDay, todayDay)
+    return active > 0 && streakUpdatedDay < todayDay && lastMySnapDay < todayDay
+}
+
+fun isStreakExpiringSoon(
+    peer: PeerEntity,
+    todayDay: Long = NexoRepository.epochDayLocal(System.currentTimeMillis())
+): Boolean = isStreakExpiringSoon(peer.streakCount, peer.streakUpdatedDay, peer.lastMySnapDay, todayDay)
+
 @Composable
 fun StreakBadge(
     streakCount: Int,
+    isExpiringSoon: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (streakCount <= 0) return
+    val bgColor = if (isExpiringSoon) WarmCoral.copy(alpha = 0.18f) else AmberPulse.copy(alpha = 0.16f)
+    val fgColor = if (isExpiringSoon) WarmCoral else AmberPulse
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(50),
-        color = AmberPulse.copy(alpha = 0.16f)
+        color = bgColor
     ) {
         Text(
-            text = "🔥 $streakCount",
+            text = if (isExpiringSoon) "⌛ 🔥 $streakCount" else "🔥 $streakCount",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
-            color = AmberPulse,
+            color = fgColor,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
         )
     }

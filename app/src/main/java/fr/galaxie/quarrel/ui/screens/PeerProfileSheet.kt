@@ -105,10 +105,14 @@ import fr.galaxie.quarrel.data.local.PeerEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.ui.components.ActivityStatusPill
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.StreakBadge
+import fr.galaxie.quarrel.ui.components.effectiveStreakCount
 import fr.galaxie.quarrel.ui.components.formatRelativeTime
+import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
+import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
 import fr.galaxie.quarrel.ui.theme.OlivePrimaryLight
 import fr.galaxie.quarrel.ui.theme.SnapBlue
@@ -142,6 +146,7 @@ fun PeerProfileScreen(
     onUpdateGroup: (groupId: String, newName: String, members: List<PeerEntity>, newAvatar: Bitmap?) -> Unit = { _, _, _, _ -> },
     onLeaveGroup: () -> Unit = {},
     onOpenChat: () -> Unit,
+    onOpenCameraForPeer: (() -> Unit)? = null,
     onShowFeedback: (String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -396,8 +401,14 @@ fun PeerProfileScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if (showStreaks && peer.streakCount > 0) {
-                                StreakBadge(streakCount = peer.streakCount)
+                            val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
+                            val activeStreak = effectiveStreakCount(peer, todayDay)
+                            val expiringStreak = isStreakExpiringSoon(peer, todayDay)
+                            if (showStreaks && activeStreak > 0) {
+                                StreakBadge(
+                                    streakCount = activeStreak,
+                                    isExpiringSoon = expiringStreak
+                                )
                             }
                         }
                         if (!peer.isGroup && peer.handle.isNotBlank()) {
@@ -442,21 +453,130 @@ fun PeerProfileScreen(
                     }
                 }
 
-                Button(
-                    onClick = onOpenChat,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("profile_sheet_chat_button"),
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SnapYellow,
-                        contentColor = SnapYellowInk
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Ouvrir la discussion", fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = onOpenChat,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("profile_sheet_chat_button"),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SnapYellow,
+                            contentColor = SnapYellowInk
+                        )
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Discussion", fontWeight = FontWeight.Bold)
+                    }
+                    if (onOpenCameraForPeer != null) {
+                        OutlinedButton(
+                            onClick = onOpenCameraForPeer,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .minimumInteractiveComponentSize()
+                                .testTag("peer_profile_send_photo_button"),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, SnapBlue.copy(alpha = 0.7f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CameraAlt,
+                                contentDescription = null,
+                                tint = SnapBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Envoyer photo", color = SnapBlue, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                if (showStreaks) {
+                    val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
+                    val activeStreak = effectiveStreakCount(peer, todayDay)
+                    val expiringStreak = isStreakExpiringSoon(peer, todayDay)
+                    val mySnapDone = peer.lastMySnapDay == todayDay
+                    val theirSnapDone = peer.lastPeerSnapDay == todayDay
+                    val streakCardTitle = when {
+                        activeStreak > 0 && expiringStreak -> "Flamme Photo 🔥 $activeStreak • ⌛ À entretenir"
+                        activeStreak > 0 && mySnapDone && theirSnapDone -> "Flamme Photo 🔥 $activeStreak • Validée aujourd’hui"
+                        activeStreak > 0 -> "Flamme Photo 🔥 $activeStreak"
+                        mySnapDone -> "Flamme Photo • En attente de sa photo"
+                        theirSnapDone -> "Flamme Photo • Envoie une photo aujourd’hui !"
+                        else -> "Flamme Photo 🔥"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (expiringStreak) WarmCoral.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
+                        border = if (expiringStreak) BorderStroke(1.dp, WarmCoral.copy(alpha = 0.45f)) else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("peer_profile_photo_streak_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = streakCardTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (expiringStreak) WarmCoral else AmberPulse,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${mediaFiles.size} photo(s)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (mySnapDone) CyberEmerald.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = if (mySnapDone) "✓ Ta photo du jour" else "○ Ta photo aujourd’hui",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (mySnapDone) CyberEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (theirSnapDone) CyberEmerald.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = if (theirSnapDone) "✓ Sa photo du jour" else "○ Sa photo aujourd’hui",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (theirSnapDone) CyberEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (!peer.isGroup) {

@@ -230,6 +230,9 @@ interface FeedPostDao {
     @Query("UPDATE feed_posts SET isLikedByMe = :liked, likesCount = :count WHERE id = :postId")
     suspend fun updateLike(postId: String, liked: Boolean, count: Int)
 
+    @Query("UPDATE feed_posts SET isLikedByMe = :liked, likesCount = :count, likedByJson = :likedByJson WHERE id = :postId")
+    suspend fun updateLikeState(postId: String, liked: Boolean, count: Int, likedByJson: String)
+
     @Query("UPDATE feed_posts SET authorName = :authorName, authorAvatarUrl = :avatarUrl WHERE authorNostrPubHex = :pubHex")
     suspend fun updateNostrAuthorProfile(pubHex: String, authorName: String, avatarUrl: String?)
 

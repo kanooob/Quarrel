@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Logout
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Password
 import androidx.compose.material.icons.filled.Person
@@ -66,6 +68,7 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -118,19 +121,23 @@ import fr.galaxie.quarrel.data.identity.BiometricLockHelper
 import fr.galaxie.quarrel.data.identity.CredentialManagerHelper
 import fr.galaxie.quarrel.data.identity.LocalIdentity
 import fr.galaxie.quarrel.data.identity.SavedAccountSummary
+import fr.galaxie.quarrel.data.local.ActivityType
 import fr.galaxie.quarrel.data.local.GroupAutoAddPolicy
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.data.local.ServerStatus
 import fr.galaxie.quarrel.data.local.ServerType
+import fr.galaxie.quarrel.federation.DiscordClient
 import fr.galaxie.quarrel.federation.FederationSyncState
 import fr.galaxie.quarrel.notifications.NexoNotificationHelper
 import fr.galaxie.quarrel.p2p.P2pStatus
 import fr.galaxie.quarrel.ui.NexoViewModel
+import fr.galaxie.quarrel.ui.components.ActivityStatusPill
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.StreakBadge
 import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
+import fr.galaxie.quarrel.ui.theme.DiscordGreen
 import fr.galaxie.quarrel.ui.theme.OlivePrimaryLight
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapYellow
@@ -141,6 +148,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
+
+private val SETTINGS_ACTIVITY_TYPES = listOf(
+    ActivityType.NONE,
+    ActivityType.GAMING,
+    ActivityType.MUSIC,
+    ActivityType.VIDEO,
+    ActivityType.STREAMING,
+    ActivityType.COMPETING,
+    ActivityType.CHILL,
+    ActivityType.WORK
+)
 
 private enum class SettingsSubMenu(val title: String) {
     HUB("Paramètres"),
@@ -206,6 +224,12 @@ fun ServersScreen(
     onTogglePeerAllowPhotos: (peerId: String, allowPhotos: Boolean) -> Unit,
     onUnblockPeer: (peerId: String) -> Unit,
     onRemovePeer: (peerId: String) -> Unit,
+    onSetActivityStatus: (type: String, detail: String) -> Unit = { _, _ -> },
+    onSetRichActivityStatus: (type: String, appName: String, details: String, state: String, withTimer: Boolean) -> Unit = { _, _, _, _, _ -> },
+    onToggleAutoDetectAudio: (Boolean) -> Unit = {},
+    onConnectDiscordByUserId: (String) -> Unit = {},
+    onRefreshDiscordAndAudio: () -> Unit = {},
+    onDisconnectDiscord: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var currentMenu by rememberSaveable { mutableStateOf(SettingsSubMenu.HUB) }
@@ -227,10 +251,27 @@ fun ServersScreen(
     var authDialogServer by remember { mutableStateOf<ServerEntity?>(null) }
     var peerToRemove by remember { mutableStateOf<PeerEntity?>(null) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var showDiscordDialog by remember { mutableStateOf(false) }
     var showAdvancedServers by remember { mutableStateOf(false) }
     var showNsec by remember { mutableStateOf(false) }
     var hasSystemNotifPerm by remember {
         mutableStateOf(NexoNotificationHelper.hasNotificationPermission(context))
+    }
+
+    var selectedActivityType by remember(identity?.activityType) {
+        mutableStateOf(identity?.activityType ?: ActivityType.NONE)
+    }
+    var activityAppEdit by remember(identity?.activityDetail) {
+        mutableStateOf(identity?.activityParts?.appName ?: "")
+    }
+    var activityDetailEdit by remember(identity?.activityDetail) {
+        mutableStateOf(identity?.activityParts?.details ?: "")
+    }
+    var activityStateEdit by remember(identity?.activityDetail) {
+        mutableStateOf(identity?.activityParts?.state ?: "")
+    }
+    var activityWithTimer by remember(identity?.activityDetail) {
+        mutableStateOf((identity?.activityParts?.startedAt ?: 0L) > 0L || identity?.activityType == ActivityType.NONE)
     }
 
     val biometricAvailable = remember { BiometricLockHelper.isBiometricAvailable(context) }
@@ -245,6 +286,19 @@ fun ServersScreen(
             onToggleNotifications(true)
         } else {
             onShowFeedback("Permission notification refusée dans les réglages Android.")
+        }
+    }
+
+    val mediaNotifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasSystemNotifPerm = granted || NexoNotificationHelper.hasNotificationPermission(context)
+        if (granted) {
+            onToggleAutoDetectAudio(true)
+            onRefreshDiscordAndAudio()
+            onShowFeedback("Accès notifications autorisé • Détection audio activée")
+        } else {
+            onShowFeedback("Permission notification refusée. Tu peux l’activer dans les réglages Android.")
         }
     }
 
@@ -439,7 +493,7 @@ fun ServersScreen(
                             icon = Icons.Filled.Person,
                             accent = SnapYellow,
                             title = "Profil",
-                            subtitle = "Pseudo, nom d’utilisateur, photo, statut et fonctions",
+                            subtitle = "Pseudo, photo, statut d’activité, Discord et fonctions",
                             testTag = "settings_menu_profil",
                             onClick = { currentMenu = SettingsSubMenu.PROFIL }
                         )
@@ -770,13 +824,419 @@ fun ServersScreen(
                                         testTag = "toggle_external_filters",
                                         onCheckedChange = onToggleEnableExternalFilters
                                     )
+                                }
+                            }
+                        }
 
-                                    OutlinedButton(
-                                        onClick = onOpenProfile,
-                                        modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize(),
-                                        shape = RoundedCornerShape(50)
+                        item(key = "profil_activity_discord_card") {
+                            Card(
+                                shape = RoundedCornerShape(22.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text("Configurer activité Kizzy & Discord")
+                                        Text(
+                                            text = "Statut d’activité (Kizzy) & Discord",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (identity.activityType.isNotBlank()) {
+                                            ActivityStatusPill(
+                                                activityType = identity.activityType,
+                                                activityDetail = identity.activityDetail
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        SETTINGS_ACTIVITY_TYPES.forEach { type ->
+                                            val selected = selectedActivityType == type
+                                            val emoji = ActivityType.emoji(type)
+                                            val chipLabel = if (emoji.isNotBlank()) "$emoji ${ActivityType.label(type)}"
+                                            else ActivityType.label(type)
+                                            FilterChip(
+                                                selected = selected,
+                                                onClick = {
+                                                    selectedActivityType = type
+                                                    if (type == ActivityType.NONE) {
+                                                        activityAppEdit = ""
+                                                        activityDetailEdit = ""
+                                                        activityStateEdit = ""
+                                                        onSetActivityStatus(ActivityType.NONE, "")
+                                                    }
+                                                },
+                                                label = { Text(chipLabel) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    selectedContainerColor = SnapBlue.copy(alpha = 0.2f),
+                                                    selectedLabelColor = SnapBlue
+                                                ),
+                                                modifier = Modifier.testTag("activity_chip_${type.ifBlank { "none" }}")
+                                            )
+                                        }
+                                    }
+
+                                    if (selectedActivityType != ActivityType.NONE) {
+                                        OutlinedTextField(
+                                            value = activityAppEdit,
+                                            onValueChange = { if (it.length <= 40) activityAppEdit = it },
+                                            label = { Text("Application / Jeu (ex : Spotify, Minecraft…)") },
+                                            singleLine = true,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("activity_app_input"),
+                                            shape = RoundedCornerShape(14.dp)
+                                        )
+
+                                        OutlinedTextField(
+                                            value = activityDetailEdit,
+                                            onValueChange = { if (it.length <= 64) activityDetailEdit = it },
+                                            label = { Text("Titre / Activité (détails)") },
+                                            singleLine = true,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("activity_detail_input"),
+                                            shape = RoundedCornerShape(14.dp)
+                                        )
+
+                                        OutlinedTextField(
+                                            value = activityStateEdit,
+                                            onValueChange = { if (it.length <= 56) activityStateEdit = it },
+                                            label = { Text("Artiste, mode ou état (optionnel)") },
+                                            singleLine = true,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("activity_state_input"),
+                                            shape = RoundedCornerShape(14.dp)
+                                        )
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Chrono en direct (timestamps)",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = "Affiche le temps écoulé comme Kizzy / Discord",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Switch(
+                                                checked = activityWithTimer,
+                                                onCheckedChange = { activityWithTimer = it },
+                                                colors = SwitchDefaults.colors(
+                                                    checkedTrackColor = SnapBlue,
+                                                    checkedThumbColor = SnapYellowInk
+                                                )
+                                            )
+                                        }
+
+                                        val mediaPresets = when (selectedActivityType) {
+                                            ActivityType.MUSIC -> listOf("Spotify", "Apple Music", "Deezer", "YouTube Music")
+                                            ActivityType.VIDEO -> listOf("YouTube", "Netflix", "Twitch", "Crunchyroll")
+                                            ActivityType.GAMING -> listOf("Minecraft", "Valorant", "Fortnite", "GTA V")
+                                            ActivityType.STREAMING -> listOf("Twitch", "YouTube Live", "Kick")
+                                            ActivityType.COMPETING -> listOf("Tournoi", "Classé", "Clash")
+                                            else -> emptyList()
+                                        }
+                                        if (mediaPresets.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                mediaPresets.forEach { preset ->
+                                                    FilterChip(
+                                                        selected = activityAppEdit.equals(preset, ignoreCase = true),
+                                                        onClick = {
+                                                            activityAppEdit = preset
+                                                            onSetRichActivityStatus(
+                                                                selectedActivityType,
+                                                                preset,
+                                                                activityDetailEdit,
+                                                                activityStateEdit,
+                                                                activityWithTimer
+                                                            )
+                                                        },
+                                                        label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        Button(
+                                            onClick = {
+                                                onSetRichActivityStatus(
+                                                    selectedActivityType,
+                                                    activityAppEdit,
+                                                    activityDetailEdit,
+                                                    activityStateEdit,
+                                                    activityWithTimer
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(50),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = SnapYellow,
+                                                contentColor = SnapYellowInk
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("save_activity_button")
+                                        ) {
+                                            Text("Appliquer le statut d’activité", fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.MusicNote,
+                                                    contentDescription = null,
+                                                    tint = DiscordGreen,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = "Détection auto média & jeux",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                    Text(
+                                                        text = "Met à jour ton statut et te met en ligne pendant la lecture",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                            Switch(
+                                                checked = identity.autoDetectAudioActivity,
+                                                onCheckedChange = onToggleAutoDetectAudio,
+                                                colors = SwitchDefaults.colors(
+                                                    checkedTrackColor = DiscordGreen,
+                                                    checkedThumbColor = SnapYellowInk
+                                                ),
+                                                modifier = Modifier.testTag("settings_auto_audio_switch")
+                                            )
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = Color(0xFF5865F2).copy(alpha = 0.14f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.SportsEsports,
+                                                        contentDescription = null,
+                                                        tint = Color(0xFF7983F5),
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                    Column {
+                                                        Text(
+                                                            text = if (identity.discordUserId.isNotBlank()) {
+                                                                "Discord : @${identity.discordUsername.ifBlank { identity.discordUserId }}"
+                                                            } else {
+                                                                "Connecter Discord"
+                                                            },
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.onSurface
+                                                        )
+                                                        Text(
+                                                            text = if (identity.discordUserId.isNotBlank()) {
+                                                                "Synchronisation d’activité & pastille active"
+                                                            } else {
+                                                                "Affiche ton jeu, musique ou statut Discord sur Quarrel"
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                }
+
+                                                if (identity.discordUserId.isNotBlank()) {
+                                                    IconButton(
+                                                        onClick = onRefreshDiscordAndAudio,
+                                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.Refresh,
+                                                            contentDescription = "Synchroniser Discord",
+                                                            tint = Color(0xFF7983F5)
+                                                        )
+                                                    }
+                                                }
+                                            }
+
+                                            if (identity.discordUserId.isNotBlank()) {
+                                                OutlinedButton(
+                                                    onClick = onDisconnectDiscord,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    shape = RoundedCornerShape(50),
+                                                    border = BorderStroke(1.dp, WarmCoral.copy(alpha = 0.5f))
+                                                ) {
+                                                    Text("Déconnecter Discord", color = WarmCoral)
+                                                }
+                                            } else {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    val authUrl = DiscordClient.buildAuthorizeUrl()
+                                                    if (authUrl != null) {
+                                                        Button(
+                                                            onClick = {
+                                                                runCatching {
+                                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+                                                                }
+                                                            },
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .minimumInteractiveComponentSize()
+                                                                .testTag("settings_discord_oauth_button"),
+                                                            shape = RoundedCornerShape(50),
+                                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5865F2))
+                                                        ) {
+                                                            Text("Se connecter avec Discord", color = Color.White, fontWeight = FontWeight.Bold)
+                                                        }
+                                                    }
+                                                    OutlinedButton(
+                                                        onClick = { showDiscordDialog = true },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("settings_discord_connect_button"),
+                                                        shape = RoundedCornerShape(50),
+                                                        border = BorderStroke(1.dp, Color(0xFF5865F2))
+                                                    ) {
+                                                        Text(
+                                                            text = if (authUrl != null) "Via ID Discord" else "Se connecter avec Discord",
+                                                            color = Color(0xFF9AA3FF)
+                                                        )
+                                                    }
+                                                }
+
+                                                Surface(
+                                                    shape = RoundedCornerShape(14.dp),
+                                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(10.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Filled.Notifications,
+                                                                contentDescription = null,
+                                                                tint = SnapYellow,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                            Text(
+                                                                text = "Accès notifications & titre du média",
+                                                                style = MaterialTheme.typography.labelLarge,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = MaterialTheme.colorScheme.onSurface
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = "Active les notifications pour détecter la musique en cours, ou relie Discord.",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasSystemNotifPerm) {
+                                                                    mediaNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                                } else if (!hasSystemNotifPerm) {
+                                                                    runCatching {
+                                                                        context.startActivity(
+                                                                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                                                            }
+                                                                        )
+                                                                    }
+                                                                } else {
+                                                                    onToggleAutoDetectAudio(true)
+                                                                    onRefreshDiscordAndAudio()
+                                                                    onShowFeedback("Détection audio & notifications synchronisées")
+                                                                }
+                                                            },
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .minimumInteractiveComponentSize()
+                                                                .testTag("settings_notification_access_button"),
+                                                            shape = RoundedCornerShape(50),
+                                                            border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.7f))
+                                                        ) {
+                                                            Text(
+                                                                text = if (hasSystemNotifPerm) {
+                                                                    "Notifications OK • Synchroniser la lecture"
+                                                                } else {
+                                                                    "Autoriser l’accès notifications"
+                                                                },
+                                                                color = SnapYellow,
+                                                                fontWeight = FontWeight.SemiBold
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2221,6 +2681,50 @@ fun ServersScreen(
             dismissButton = {
                 TextButton(onClick = { authDialogServer = null }) {
                     Text("Fermer")
+                }
+            }
+        )
+    }
+
+    if (showDiscordDialog) {
+        var discordIdInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showDiscordDialog = false },
+            title = { Text("Relier Discord") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Entre ton identifiant Discord (17-20 chiffres) pour synchroniser ton statut en direct.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = discordIdInput,
+                        onValueChange = { discordIdInput = it.filter { ch -> ch.isDigit() }.take(22) },
+                        label = { Text("ID utilisateur Discord") },
+                        placeholder = { Text("Ex : 123456789012345678") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("discord_id_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onConnectDiscordByUserId(discordIdInput)
+                        showDiscordDialog = false
+                    },
+                    enabled = discordIdInput.length >= 15,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5865F2))
+                ) {
+                    Text("Connecter", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscordDialog = false }) {
+                    Text("Annuler")
                 }
             }
         )

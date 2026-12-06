@@ -776,25 +776,37 @@ class NexoRepository(
     }
 
     /**
-     * Updates daily flame streak for [peerId] upon message/photo activity.
+     * Updates daily flame streak for [peerId] upon photo activity.
      */
-    suspend fun updateStreakForActivity(peerId: String, isFromMe: Boolean, timestampMillis: Long) {
+    suspend fun updateStreakForActivity(
+        peerId: String,
+        isFromMe: Boolean,
+        timestampMillis: Long,
+        isPhoto: Boolean = true
+    ) {
         val peer = peerDao.getPeerById(peerId) ?: return
         val day = epochDayLocal(timestampMillis)
-        val myDay = if (isFromMe) maxOf(peer.lastMySnapDay, day) else peer.lastMySnapDay
-        val theirDay = if (!isFromMe) maxOf(peer.lastPeerSnapDay, day) else peer.lastPeerSnapDay
-
+        var myDay = peer.lastMySnapDay
+        var theirDay = peer.lastPeerSnapDay
         var streak = peer.streakCount
         var updatedDay = peer.streakUpdatedDay
 
         if (peer.streakUpdatedDay > 0L && day - peer.streakUpdatedDay > 1L) {
-            // Streak expired because a full calendar day passed without mutual exchange
+            // Streak expired because a full calendar day passed without mutual photo exchange
             streak = 0
         }
 
-        if (myDay == day && theirDay == day && updatedDay < day) {
-            streak = if (updatedDay == day - 1L && streak > 0) streak + 1 else maxOf(1, streak)
-            updatedDay = day
+        if (isPhoto) {
+            if (isFromMe) {
+                myDay = maxOf(peer.lastMySnapDay, day)
+            } else {
+                theirDay = maxOf(peer.lastPeerSnapDay, day)
+            }
+
+            if (myDay == day && theirDay == day && updatedDay < day) {
+                streak = if (updatedDay == day - 1L && streak > 0) streak + 1 else maxOf(1, streak)
+                updatedDay = day
+            }
         }
 
         if (streak != peer.streakCount ||
@@ -838,7 +850,12 @@ class NexoRepository(
         )
         val rowId = chatDao.insertMessage(message)
         if (rowId != -1L) {
-            updateStreakForActivity(peer.peerId, isFromMe = true, timestampMillis = timestamp)
+            updateStreakForActivity(
+                peerId = peer.peerId,
+                isFromMe = true,
+                timestampMillis = timestamp,
+                isPhoto = imageBytes != null
+            )
             if (imageBytes != null) {
                 identityStore.recordScoreEvent(photosSentDelta = 1)
             } else {
@@ -913,7 +930,12 @@ class NexoRepository(
             )
         )
         if (rowId != -1L) {
-            updateStreakForActivity(peer.peerId, isFromMe = true, timestampMillis = timestampMillis)
+            updateStreakForActivity(
+                peerId = peer.peerId,
+                isFromMe = true,
+                timestampMillis = timestampMillis,
+                isPhoto = imageBytes != null
+            )
             if (imageBytes != null) {
                 identityStore.recordScoreEvent(photosSentDelta = 1)
             } else {
@@ -965,7 +987,12 @@ class NexoRepository(
         )
         if (insertedRowId != -1L) {
             peerDao.incrementUnread(peer.peerId)
-            updateStreakForActivity(peer.peerId, isFromMe = false, timestampMillis = timestampMillis)
+            updateStreakForActivity(
+                peerId = peer.peerId,
+                isFromMe = false,
+                timestampMillis = timestampMillis,
+                isPhoto = imageBytes != null
+            )
             if (imageBytes != null) {
                 identityStore.recordScoreEvent(photosReceivedDelta = 1)
             } else {
@@ -1023,7 +1050,12 @@ class NexoRepository(
             )
         )
         if (insertedRowId != -1L) {
-            updateStreakForActivity(peer.peerId, isFromMe = true, timestampMillis = timestampMillis)
+            updateStreakForActivity(
+                peerId = peer.peerId,
+                isFromMe = true,
+                timestampMillis = timestampMillis,
+                isPhoto = imageBytes != null
+            )
         }
         return insertedRowId != -1L
     }
@@ -1071,7 +1103,22 @@ class NexoRepository(
         if (!isMine && rowId != -1L) {
             if (imageBytes != null) {
                 identityStore.recordScoreEvent(photosReceivedDelta = 1)
-                peer?.let { updateStreakForActivity(it.peerId, isFromMe = false, timestampMillis = timestampMillis) }
+                peer?.let {
+                    updateStreakForActivity(
+                        peerId = it.peerId,
+                        isFromMe = false,
+                        timestampMillis = timestampMillis,
+                        isPhoto = true
+                    )
+                }
+                if (!audiencePeerId.isNullOrBlank() && audiencePeerId.startsWith("group_")) {
+                    updateStreakForActivity(
+                        peerId = audiencePeerId,
+                        isFromMe = false,
+                        timestampMillis = timestampMillis,
+                        isPhoto = true
+                    )
+                }
             } else {
                 identityStore.recordScoreEvent(messagesReceivedDelta = 1)
             }
@@ -1094,19 +1141,21 @@ class NexoRepository(
         filterName: String? = null,
         sourceType: String = PostSourceType.P2P,
         serverUrl: String = "",
-        targetAudiencePeer: PeerEntity? = null
+        targetAudiencePeers: List<PeerEntity> = emptyList()
     ): Pair<FeedPostEntity, List<OutboxPacketEntity>> {
         val me = getOrCreateIdentity()
         val postId = UUID.randomUUID().toString()
         val timestamp = System.currentTimeMillis()
         val sanitizedBytes = imageBytes?.let { stripImageMetadata(it) }
         val savedPath = sanitizedBytes?.let { saveMediaBytes(it, "post") }
-        val audienceLabel = if (targetAudiencePeer != null) {
-            if (targetAudiencePeer.isGroup) {
-                "Uniquement : groupe ${targetAudiencePeer.displayName}"
-            } else {
-                "Uniquement : ${targetAudiencePeer.displayName}"
-            }
+        val distinctTargets = targetAudiencePeers.distinctBy { it.peerId }
+        val audiencePeerId = if (distinctTargets.isNotEmpty()) {
+            distinctTargets.joinToString(",") { it.peerId }
+        } else {
+            null
+        }
+        val audienceLabel = if (distinctTargets.isNotEmpty()) {
+            distinctTargets.joinToString(", ") { it.displayName }
         } else {
             ""
         }
@@ -1122,27 +1171,52 @@ class NexoRepository(
             sourceType = sourceType,
             serverUrl = serverUrl,
             authorNostrPubHex = me.nostrPublicKeyHex,
-            audiencePeerId = targetAudiencePeer?.peerId,
+            audiencePeerId = audiencePeerId,
             audienceLabel = audienceLabel
         )
         val rowId = feedDao.insertPost(post)
         if (rowId != -1L) {
             if (imageBytes != null) {
                 identityStore.recordScoreEvent(photosSentDelta = 1)
+                val streakTargetIds = if (distinctTargets.isNotEmpty()) {
+                    distinctTargets.flatMap { target ->
+                        if (target.isGroup) {
+                            val memberIds = extractGroupMemberHexes(target)
+                                .mapNotNull { hex -> peerDao.getPeerByNostrPubHex(hex)?.peerId }
+                            listOf(target.peerId) + memberIds
+                        } else {
+                            listOf(target.peerId)
+                        }
+                    }.distinct()
+                } else {
+                    peerDao.getAllPeersOnce()
+                        .filter { it.isApproved && !it.isBlocked && !it.isGroup && it.allowPhotos }
+                        .map { it.peerId }
+                }
+                for (targetId in streakTargetIds) {
+                    updateStreakForActivity(
+                        peerId = targetId,
+                        isFromMe = true,
+                        timestampMillis = timestamp,
+                        isPhoto = true
+                    )
+                }
             } else {
                 identityStore.recordScoreEvent(messagesSentDelta = 1)
             }
         }
 
         val innerJson = buildPostPayloadJson(post, imageBytes)
-        val peers = when {
-            targetAudiencePeer == null -> peerDao.getAllP2pPeersForPhotosOnce()
-            !targetAudiencePeer.isGroup &&
-                targetAudiencePeer.protocol == PeerProtocol.P2P &&
-                targetAudiencePeer.isApproved &&
-                !targetAudiencePeer.isBlocked &&
-                targetAudiencePeer.publicKeyBase64.isNotBlank() -> listOf(targetAudiencePeer)
-            else -> emptyList()
+        val peers = if (distinctTargets.isEmpty()) {
+            peerDao.getAllP2pPeersForPhotosOnce()
+        } else {
+            distinctTargets.filter {
+                !it.isGroup &&
+                    it.protocol == PeerProtocol.P2P &&
+                    it.isApproved &&
+                    !it.isBlocked &&
+                    it.publicKeyBase64.isNotBlank()
+            }
         }
         val packets = peers.map { peer ->
             val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
@@ -1201,9 +1275,16 @@ class NexoRepository(
             put("timestamp", post.timestamp)
             if (!post.audiencePeerId.isNullOrBlank()) {
                 put("exclusive", true)
+                if (post.audienceLabel.isNotBlank()) {
+                    put("audienceLabel", post.audienceLabel)
+                }
             }
             if (post.isEdited) {
                 put("isEdited", true)
+            }
+            val likers = parseLikedByList(post.likedByJson)
+            if (likers.isNotEmpty()) {
+                put("likedBy", JSONArray(likers))
             }
             if (imageBytes != null) {
                 put("imageBase64", Base64.encodeToString(imageBytes, Base64.NO_WRAP))
@@ -1272,6 +1353,15 @@ class NexoRepository(
                             )
                             return true
                         }
+                        "like_post" -> {
+                            val targetId = json.optString("targetId", "")
+                            val liked = json.optBoolean("liked", true)
+                            val actorKey = (peer.nostrPubHex?.takeIf { it.isNotBlank() } ?: peer.peerId).lowercase()
+                            if (targetId.isNotBlank()) {
+                                applyRemotePostLike(targetId, actorKey, liked)
+                            }
+                            return true
+                        }
                         "presence" -> {
                             val actType = json.optString("activityType", "")
                             val ts = json.optLong("ts", System.currentTimeMillis())
@@ -1338,7 +1428,12 @@ class NexoRepository(
                         )
                     )
                     if (rowId != -1L) {
-                        updateStreakForActivity(senderId, isFromMe = false, timestampMillis = timestamp)
+                        updateStreakForActivity(
+                            peerId = senderId,
+                            isFromMe = false,
+                            timestampMillis = timestamp,
+                            isPhoto = savedPath != null
+                        )
                         if (savedPath != null) {
                             identityStore.recordScoreEvent(photosReceivedDelta = 1)
                         } else {
@@ -1368,6 +1463,16 @@ class NexoRepository(
                     val timestamp = json.optLong("timestamp", System.currentTimeMillis())
                     val isEdited = json.optBoolean("isEdited", false)
                     val isExclusive = json.optBoolean("exclusive", false)
+                    val likedByArr = json.optJSONArray("likedBy")
+                    val likedByList = buildList {
+                        if (likedByArr != null) {
+                            for (i in 0 until likedByArr.length()) {
+                                val v = likedByArr.optString(i).trim().lowercase()
+                                if (v.isNotBlank() && v !in this) add(v)
+                            }
+                        }
+                    }
+                    val myActorKey = me.nostrPublicKeyHex.ifBlank { me.peerId }.lowercase()
                     val imgBase64 = json.optString("imageBase64", "")
                     val savedPath = if (imgBase64.isNotBlank()) {
                         saveMediaBytes(Base64.decode(imgBase64, Base64.DEFAULT), "post")
@@ -1382,16 +1487,24 @@ class NexoRepository(
                             imagePath = savedPath,
                             filterName = filterName,
                             timestamp = timestamp,
+                            likesCount = likedByList.size,
+                            isLikedByMe = myActorKey in likedByList,
                             sourceType = PostSourceType.P2P,
                             isEdited = isEdited,
                             audiencePeerId = if (isExclusive) senderId else null,
-                            audienceLabel = if (isExclusive) "Uniquement pour toi" else ""
+                            audienceLabel = if (isExclusive) peer.displayName else "",
+                            likedByJson = JSONArray(likedByList).toString()
                         )
                     )
                     if (rowId != -1L) {
                         if (savedPath != null) {
                             identityStore.recordScoreEvent(photosReceivedDelta = 1)
-                            updateStreakForActivity(senderId, isFromMe = false, timestampMillis = timestamp)
+                            updateStreakForActivity(
+                                peerId = senderId,
+                                isFromMe = false,
+                                timestampMillis = timestamp,
+                                isPhoto = true
+                            )
                         } else {
                             identityStore.recordScoreEvent(messagesReceivedDelta = 1)
                         }
@@ -1423,13 +1536,15 @@ class NexoRepository(
             if (existing == null) {
                 feedDao.insertPost(incoming)
             } else {
+                val mergedLikers = (parseLikedByList(existing.likedByJson) + parseLikedByList(incoming.likedByJson)).distinct()
                 feedDao.upsertPosts(
                     listOf(
                         incoming.copy(
                             isLikedByMe = existing.isLikedByMe || incoming.isLikedByMe,
-                            likesCount = maxOf(existing.likesCount, incoming.likesCount),
+                            likesCount = maxOf(existing.likesCount, incoming.likesCount, mergedLikers.size),
                             imagePath = existing.imagePath ?: incoming.imagePath,
-                            isEdited = existing.isEdited || incoming.isEdited
+                            isEdited = existing.isEdited || incoming.isEdited,
+                            likedByJson = JSONArray(mergedLikers).toString()
                         )
                     )
                 )
@@ -1453,7 +1568,12 @@ class NexoRepository(
             feedDao.getMyPostsSince(me.peerId, sinceTimestamp)
         }
         return myPosts
-            .filter { it.id !in knownPostIds && (it.audiencePeerId == null || it.audiencePeerId == peer.peerId) }
+            .filter { post ->
+                post.id !in knownPostIds && (
+                    post.audiencePeerId.isNullOrBlank() ||
+                        post.audiencePeerId.split(",").any { it.trim() == peer.peerId }
+                    )
+            }
             .map { encryptPostForPeer(it, peer) }
     }
 
@@ -1470,12 +1590,61 @@ class NexoRepository(
         }
     }
 
-    suspend fun toggleLike(postId: String): FeedPostEntity? {
+    private fun parseLikedByList(jsonStr: String): MutableList<String> {
+        if (jsonStr.isBlank()) return mutableListOf()
+        return runCatching {
+            val arr = JSONArray(jsonStr)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim().lowercase()
+                    if (v.isNotBlank() && v !in this) add(v)
+                }
+            }.toMutableList()
+        }.getOrDefault(mutableListOf())
+    }
+
+    suspend fun toggleLike(postId: String): Pair<FeedPostEntity, Boolean>? {
         val post = feedDao.getPostById(postId) ?: return null
+        val me = getOrCreateIdentity()
+        val myActorKey = me.nostrPublicKeyHex.ifBlank { me.peerId }.lowercase()
+        val likers = parseLikedByList(post.likedByJson)
+        val externalDelta = (post.likesCount - likers.size - (if (post.isLikedByMe && myActorKey !in likers) 1 else 0))
+            .coerceAtLeast(0)
         val newLiked = !post.isLikedByMe
-        val newCount = if (newLiked) post.likesCount + 1 else (post.likesCount - 1).coerceAtLeast(0)
-        feedDao.updateLike(postId, newLiked, newCount)
-        return post.copy(isLikedByMe = newLiked, likesCount = newCount)
+        if (newLiked) {
+            if (myActorKey !in likers) likers.add(myActorKey)
+        } else {
+            likers.removeAll { it == myActorKey || it == me.peerId.lowercase() }
+        }
+        val newCount = externalDelta + likers.size
+        val updatedJson = JSONArray(likers).toString()
+        feedDao.updateLikeState(postId, newLiked, newCount, updatedJson)
+        return post.copy(
+            isLikedByMe = newLiked,
+            likesCount = newCount,
+            likedByJson = updatedJson
+        ) to newLiked
+    }
+
+    suspend fun applyRemotePostLike(postId: String, actorKey: String, liked: Boolean) {
+        val post = feedDao.getPostById(postId) ?: return
+        val normalizedActor = actorKey.trim().lowercase()
+        if (normalizedActor.isBlank()) return
+        val me = getOrCreateIdentity()
+        val myActorKey = me.nostrPublicKeyHex.ifBlank { me.peerId }.lowercase()
+        val likers = parseLikedByList(post.likedByJson)
+        val externalDelta = (post.likesCount - likers.size - (if (post.isLikedByMe && myActorKey !in likers) 1 else 0))
+            .coerceAtLeast(0)
+        if (liked) {
+            if (normalizedActor !in likers) likers.add(normalizedActor)
+        } else {
+            likers.removeAll { it == normalizedActor }
+        }
+        val isFromMyOtherDevice = normalizedActor == myActorKey || normalizedActor == me.peerId.lowercase()
+        val newLikedByMe = if (isFromMyOtherDevice) liked else post.isLikedByMe
+        val newCount = externalDelta + likers.size + (if (newLikedByMe && myActorKey !in likers) 1 else 0)
+        val updatedJson = JSONArray(likers).toString()
+        feedDao.updateLikeState(postId, newLikedByMe, newCount, updatedJson)
     }
 
     suspend fun getPostById(postId: String): FeedPostEntity? =
@@ -1522,35 +1691,90 @@ class NexoRepository(
     }
 
     suspend fun ensureDefaultFreeEncryptedServersSeeded() {
-        if (identityStore.hasSeededDefaultServers()) return
-        val existing = serverDao.getAllServersOnce()
-        if (existing.isEmpty()) {
-            val now = System.currentTimeMillis()
-            val defaults = listOf(
-                ServerEntity(
-                    id = "default_nos_lol",
-                    type = ServerType.NOSTR,
-                    url = "wss://nos.lol",
-                    name = "nos.lol (Gratuit • E2EE)",
-                    description = "Serveur gratuit sans compte. Stocke uniquement vos photos et conversations chiffrées.",
-                    enabled = true,
-                    status = ServerStatus.IDLE,
-                    addedAt = now
-                ),
-                ServerEntity(
-                    id = "default_damus_io",
-                    type = ServerType.NOSTR,
-                    url = "wss://relay.damus.io",
-                    name = "relay.damus.io (Gratuit • E2EE)",
-                    description = "Serveur relais gratuit redondant pour conserver vos conversations et images chiffrées.",
-                    enabled = true,
-                    status = ServerStatus.IDLE,
-                    addedAt = now + 1
+        val now = System.currentTimeMillis()
+        if (!identityStore.hasSeededDefaultServers()) {
+            val existing = serverDao.getAllServersOnce()
+            if (existing.isEmpty()) {
+                val defaults = listOf(
+                    ServerEntity(
+                        id = "default_nos_lol",
+                        type = ServerType.NOSTR,
+                        url = "wss://nos.lol",
+                        name = "nos.lol",
+                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                        enabled = true,
+                        status = ServerStatus.IDLE,
+                        addedAt = now
+                    ),
+                    ServerEntity(
+                        id = "default_damus_io",
+                        type = ServerType.NOSTR,
+                        url = "wss://relay.damus.io",
+                        name = "relay.damus.io",
+                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                        enabled = true,
+                        status = ServerStatus.IDLE,
+                        addedAt = now + 1
+                    ),
+                    ServerEntity(
+                        id = "default_primal_net",
+                        type = ServerType.NOSTR,
+                        url = "wss://relay.primal.net",
+                        name = "Primal Public Relay",
+                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                        enabled = true,
+                        status = ServerStatus.IDLE,
+                        addedAt = now + 2
+                    )
                 )
-            )
-            defaults.forEach { serverDao.upsertServer(it) }
+                defaults.forEach { serverDao.upsertServer(it) }
+            }
+            identityStore.markDefaultServersSeeded()
+            return
         }
-        identityStore.markDefaultServersSeeded()
+
+        if (!identityStore.hasMigratedPrimalCleanServers()) {
+            val existing = serverDao.getAllServersOnce()
+            for (srv in existing) {
+                val cleanedName = srv.name
+                    .replace(" (Gratuit • E2EE)", "", ignoreCase = true)
+                    .replace("(Gratuit • E2EE)", "", ignoreCase = true)
+                    .trim()
+                    .let { base ->
+                        if (srv.url.equals("wss://relay.primal.net", ignoreCase = true) &&
+                            base.equals("relay.primal.net", ignoreCase = true)
+                        ) {
+                            "Primal Public Relay"
+                        } else {
+                            base
+                        }
+                    }
+                val cleanedDesc = if (srv.description.contains("gratuit", ignoreCase = true)) {
+                    "Serveur relais Nostr pour synchroniser tes messages et photos."
+                } else {
+                    srv.description
+                }
+                if (cleanedName != srv.name || cleanedDesc != srv.description) {
+                    serverDao.upsertServer(srv.copy(name = cleanedName, description = cleanedDesc))
+                }
+            }
+            val hasPrimal = existing.any { it.url.equals("wss://relay.primal.net", ignoreCase = true) }
+            if (!hasPrimal) {
+                serverDao.upsertServer(
+                    ServerEntity(
+                        id = "default_primal_net",
+                        type = ServerType.NOSTR,
+                        url = "wss://relay.primal.net",
+                        name = "Primal Public Relay",
+                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                        enabled = true,
+                        status = ServerStatus.IDLE,
+                        addedAt = now
+                    )
+                )
+            }
+            identityStore.markPrimalCleanServersMigrated()
+        }
     }
 
     suspend fun deleteServer(server: ServerEntity) {

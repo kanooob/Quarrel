@@ -15,7 +15,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,13 +44,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Visibility
@@ -71,6 +72,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,6 +82,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -104,11 +107,15 @@ import fr.galaxie.quarrel.data.local.ActivityType
 import fr.galaxie.quarrel.data.local.ChatMessageEntity
 import fr.galaxie.quarrel.data.local.DeliveryStatus
 import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.ui.PendingChatReply
 import fr.galaxie.quarrel.ui.components.ActivityStatusPill
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.StreakBadge
+import fr.galaxie.quarrel.ui.components.effectiveStreakCount
 import fr.galaxie.quarrel.ui.components.formatRelativeTime
+import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
+import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapYellow
@@ -140,19 +147,24 @@ fun ChatDetailScreen(
     onToggleAllMessagesHidden: (hidden: Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onOpenPeerProfile: () -> Unit,
+    onOpenCameraForPeer: (() -> Unit)? = null,
     onShowFeedback: (String) -> Unit,
     onClearUnread: () -> Unit
 ) {
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val latestOnBack by rememberUpdatedState(onBack)
     var messageText by remember { mutableStateOf("") }
     var zoomedImageFile by remember { mutableStateOf<File?>(null) }
     var selectedMessageForActions by remember { mutableStateOf<ChatMessageEntity?>(null) }
     var editingMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
     var replyDraft by remember { mutableStateOf<PendingChatReply?>(null) }
     val listState = rememberLazyListState()
+    val swipeBackOffset = remember { Animatable(0f) }
+    val swipeBackThresholdPx = remember(density) { with(density) { 84.dp.toPx() } }
 
     LaunchedEffect(initialReply, peer?.peerId) {
         if (initialReply != null && (peer == null || initialReply.peerId == peer.peerId)) {
@@ -163,6 +175,9 @@ fun ChatDetailScreen(
 
     val showStreaks = identity?.showStreaksAndScore ?: true
     val showActivity = identity?.shareActivityStatus ?: true
+    val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
+    val activeStreak = peer?.let { effectiveStreakCount(it, todayDay) } ?: 0
+    val expiringStreak = peer?.let { isStreakExpiringSoon(it, todayDay) } ?: false
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -191,10 +206,77 @@ fun ChatDetailScreen(
         }
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedRight = false
+                    var aborted = false
+                    val touchSlop = viewConfiguration.touchSlop
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (lockedRight) {
+                                if (totalDx >= swipeBackThresholdPx) {
+                                    latestOnBack()
+                                } else {
+                                    scope.launch {
+                                        swipeBackOffset.animateTo(
+                                            0f,
+                                            spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        if (change.isConsumed) {
+                            aborted = true
+                            break
+                        }
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+                        if (!lockedRight) {
+                            if (abs(totalDy) > touchSlop && abs(totalDy) > abs(totalDx)) {
+                                aborted = true
+                                break
+                            }
+                            if (totalDx < -touchSlop) {
+                                aborted = true
+                                break
+                            }
+                            if (totalDx > touchSlop && totalDx > abs(totalDy)) {
+                                lockedRight = true
+                                change.consume()
+                            }
+                        } else {
+                            change.consume()
+                            val clamped = totalDx.coerceAtLeast(0f)
+                            scope.launch { swipeBackOffset.snapTo(clamped) }
+                        }
+                    }
+                    if (aborted && swipeBackOffset.value != 0f) {
+                        scope.launch { swipeBackOffset.animateTo(0f) }
+                    }
+                }
+            }
+    ) {
+        Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .offset { IntOffset(swipeBackOffset.value.roundToInt(), 0) },
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 tonalElevation = 2.dp
@@ -250,8 +332,11 @@ fun ChatDetailScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
-                                    if (showStreaks && peer.streakCount > 0) {
-                                        StreakBadge(streakCount = peer.streakCount)
+                                    if (showStreaks && activeStreak > 0) {
+                                        StreakBadge(
+                                            streakCount = activeStreak,
+                                            isExpiringSoon = expiringStreak
+                                        )
                                     }
                                 }
                                 val hasFriendActivity = !peer.isGroup && showActivity && peer.activityType.isNotBlank()
@@ -281,6 +366,27 @@ fun ChatDetailScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                    if (onOpenCameraForPeer != null && peer?.isApproved == true) {
+                        IconButton(
+                            onClick = onOpenCameraForPeer,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                                )
+                                .minimumInteractiveComponentSize()
+                                .testTag("chat_header_camera_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CameraAlt,
+                                contentDescription = "Envoyer une photo",
+                                tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
                 }
@@ -532,6 +638,45 @@ fun ChatDetailScreen(
                             }
                         }
                     }
+                    if (peer != null && showStreaks && activeStreak > 0) {
+                        if (expiringStreak) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = WarmCoral.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .let { m -> if (onOpenCameraForPeer != null) m.clickable(onClick = onOpenCameraForPeer) else m }
+                                    .testTag("chat_streak_expiring_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "⌛ Envoie une photo aujourd’hui pour garder ta flamme 🔥 $activeStreak",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = WarmCoral
+                                    )
+                                }
+                            }
+                        } else if (peer.streakUpdatedDay == todayDay) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = AmberPulse.copy(alpha = 0.14f),
+                                modifier = Modifier.testTag("chat_streak_validated_banner")
+                            ) {
+                                Text(
+                                    text = "🔥 Flamme photo $activeStreak validée aujourd’hui",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AmberPulse,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -544,11 +689,6 @@ fun ChatDetailScreen(
                     resolvedReplyImagePath = resolvedReplyImg,
                     onImageClick = { file -> zoomedImageFile = file },
                     onLongPress = {
-                        if (!msg.isDeleted) {
-                            selectedMessageForActions = msg
-                        }
-                    },
-                    onSwipeRight = {
                         if (!msg.isDeleted) {
                             selectedMessageForActions = msg
                         }
@@ -572,6 +712,7 @@ fun ChatDetailScreen(
                 )
             }
         }
+    }
     }
 
     if (selectedMessageForActions != null) {
@@ -759,7 +900,6 @@ private fun ChatBubbleItem(
     resolvedReplyImagePath: String? = null,
     onImageClick: (File) -> Unit,
     onLongPress: () -> Unit,
-    onSwipeRight: () -> Unit,
     onSwipeLeft: () -> Unit,
     onReactionClick: (String) -> Unit
 ) {
@@ -791,28 +931,7 @@ private fun ChatBubbleItem(
     }
 
     Box(modifier = Modifier.fillMaxWidth()) {
-        if (offsetX.value > 6f) {
-            val progress = (offsetX.value / triggerThresholdPx).coerceIn(0f, 1f)
-            Surface(
-                shape = CircleShape,
-                color = SnapYellow.copy(alpha = 0.16f + 0.16f * progress),
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 6.dp)
-                    .size(34.dp)
-                    .scale(0.65f + 0.35f * progress)
-                    .alpha(progress)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreHoriz,
-                        contentDescription = null,
-                        tint = SnapYellow,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-        } else if (offsetX.value < -6f) {
+        if (offsetX.value < -6f) {
             val progress = (-offsetX.value / triggerThresholdPx).coerceIn(0f, 1f)
             Surface(
                 shape = CircleShape,
@@ -841,53 +960,60 @@ private fun ChatBubbleItem(
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) }
                 .pointerInput(message.id, message.isDeleted) {
                     if (message.isDeleted) return@pointerInput
-                    var currentDrag = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            currentDrag = offsetX.value
-                            hapticTriggered = false
-                        },
-                        onHorizontalDrag = { change, dragAmount ->
-                            change.consume()
-                            currentDrag = (currentDrag + dragAmount * 0.65f)
-                                .coerceIn(-maxDragPx, maxDragPx)
-                            val target = currentDrag
-                            coroutineScope.launch { offsetX.snapTo(target) }
-                            if (!hapticTriggered && abs(target) >= triggerThresholdPx) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                hapticTriggered = true
-                            } else if (hapticTriggered && abs(target) < triggerThresholdPx) {
-                                hapticTriggered = false
-                            }
-                        },
-                        onDragEnd = {
-                            val finalOffset = currentDrag
-                            when {
-                                finalOffset >= triggerThresholdPx -> onSwipeRight()
-                                finalOffset <= -triggerThresholdPx -> onSwipeLeft()
-                            }
-                            coroutineScope.launch {
-                                offsetX.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMedium
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var currentDrag = 0f
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lockedLeft = false
+                        hapticTriggered = false
+                        val touchSlop = viewConfiguration.touchSlop
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (lockedLeft && currentDrag <= -triggerThresholdPx) {
+                                    onSwipeLeft()
+                                }
+                                coroutineScope.launch {
+                                    offsetX.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMedium
+                                        )
                                     )
-                                )
+                                }
+                                break
                             }
-                        },
-                        onDragCancel = {
-                            coroutineScope.launch {
-                                offsetX.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMedium
-                                    )
-                                )
+                            if (change.isConsumed) break
+                            val delta = change.positionChange()
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (!lockedLeft) {
+                                if (abs(totalDy) > touchSlop && abs(totalDy) > abs(totalDx)) break
+                                // Let rightward swipes propagate cleanly to screen-level back navigation
+                                if (totalDx > touchSlop) break
+                                if (totalDx < -touchSlop && abs(totalDx) > abs(totalDy)) {
+                                    lockedLeft = true
+                                    change.consume()
+                                }
+                            } else {
+                                change.consume()
+                                currentDrag = (currentDrag + delta.x * 0.65f).coerceIn(-maxDragPx, 0f)
+                                val target = currentDrag
+                                coroutineScope.launch { offsetX.snapTo(target) }
+                                if (!hapticTriggered && abs(target) >= triggerThresholdPx) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    hapticTriggered = true
+                                } else if (hapticTriggered && abs(target) < triggerThresholdPx) {
+                                    hapticTriggered = false
+                                }
                             }
                         }
-                    )
+                    }
                 },
             horizontalAlignment = if (isMe) Alignment.End else Alignment.Start
         ) {

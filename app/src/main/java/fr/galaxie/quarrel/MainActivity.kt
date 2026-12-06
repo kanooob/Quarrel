@@ -568,6 +568,9 @@ fun NexoAppRoot(
                                         onOpenPeerProfile = { peer ->
                                             navController.navigate(NexoRoutes.peerProfile(peer.peerId))
                                         },
+                                        onOpenChat = { targetPeerId ->
+                                            navController.navigate(NexoRoutes.chatDetail(targetPeerId))
+                                        },
                                         onBlockPeer = { viewModel.blockPeer(it) },
                                         onAcceptPendingRequest = { viewModel.acceptPendingRequest(it) },
                                         onDismissPendingRequest = { viewModel.dismissPendingRequest(it) },
@@ -584,8 +587,7 @@ fun NexoAppRoot(
                                             (pagerState.currentPage == cameraTabIndex || pagerState.targetPage == cameraTabIndex),
                                         targetAudiencePeer = peers.find { it.peerId == cameraTargetPeerId },
                                         onClearTargetAudience = { cameraTargetPeerId = null },
-                                        onPublishToFeed = { bitmap, filter, caption, includeStamp, weatherBadge, lensBmp ->
-                                            val scopedPeerId = cameraTargetPeerId
+                                        onPublishToFeed = { bitmap, filter, caption, includeStamp, weatherBadge, lensBmp, targetAudiencePeerIds ->
                                             viewModel.publishFilteredPhotoPost(
                                                 bitmap = bitmap,
                                                 filter = filter,
@@ -593,7 +595,7 @@ fun NexoAppRoot(
                                                 includeTimestampSticker = includeStamp,
                                                 weatherBadgeText = weatherBadge,
                                                 lensStickerBitmap = lensBmp,
-                                                targetAudiencePeerId = scopedPeerId
+                                                targetAudiencePeerIds = targetAudiencePeerIds
                                             ) {
                                                 cameraTargetPeerId = null
                                                 selectMainTab(NexoRoutes.FEED)
@@ -649,14 +651,6 @@ fun NexoAppRoot(
                                 isSelfOnline = isSelfOnline,
                                 onBack = { navController.popBackStack() },
                                 onOpenSettings = { navController.navigate(NexoRoutes.SETTINGS) },
-                                onSetActivityStatus = { type, detail -> viewModel.setActivityStatus(type, detail) },
-                                onSetRichActivityStatus = { type, appName, details, state, withTimer ->
-                                    viewModel.setRichActivityStatus(type, appName, details, state, withTimer)
-                                },
-                                onToggleAutoDetectAudio = { viewModel.setAutoDetectAudioActivity(it) },
-                                onConnectDiscordByUserId = { viewModel.connectDiscordByUserId(it) },
-                                onRefreshDiscordAndAudio = { viewModel.refreshDiscordAndAudioActivity(showNotice = true) },
-                                onDisconnectDiscord = { viewModel.disconnectDiscord() },
                                 onShowFeedback = { viewModel.showFeedback(it) }
                             )
                         }
@@ -680,6 +674,14 @@ fun NexoAppRoot(
                                 },
                                 onUpdateHandle = { raw, cb -> viewModel.updateHandle(raw, cb) },
                                 onSaveProfilePhoto = { viewModel.saveMyProfilePhoto(it) },
+                                onSetActivityStatus = { type, detail -> viewModel.setActivityStatus(type, detail) },
+                                onSetRichActivityStatus = { type, appName, details, state, withTimer ->
+                                    viewModel.setRichActivityStatus(type, appName, details, state, withTimer)
+                                },
+                                onToggleAutoDetectAudio = { viewModel.setAutoDetectAudioActivity(it) },
+                                onConnectDiscordByUserId = { viewModel.connectDiscordByUserId(it) },
+                                onRefreshDiscordAndAudio = { viewModel.refreshDiscordAndAudioActivity(showNotice = true) },
+                                onDisconnectDiscord = { viewModel.disconnectDiscord() },
                                 onSwitchAccount = { viewModel.switchAccount(it) },
                                 onAddNewAccount = { viewModel.startAddNewAccount() },
                                 onRemoveSavedAccount = { viewModel.removeSavedAccount(it) },
@@ -783,6 +785,10 @@ fun NexoAppRoot(
                                 onOpenPeerProfile = {
                                     navController.navigate(NexoRoutes.peerProfile(peerId))
                                 },
+                                onOpenCameraForPeer = {
+                                    cameraTargetPeerId = peerId
+                                    selectMainTab(NexoRoutes.CAMERA)
+                                },
                                 onShowFeedback = { viewModel.showFeedback(it) },
                                 onClearUnread = { viewModel.clearUnread(peerId) }
                             )
@@ -828,6 +834,10 @@ fun NexoAppRoot(
                                         navController.navigate(NexoRoutes.chatDetail(peerId)) {
                                             launchSingleTop = true
                                         }
+                                    },
+                                    onOpenCameraForPeer = {
+                                        cameraTargetPeerId = peerId
+                                        selectMainTab(NexoRoutes.CAMERA)
                                     },
                                     onShowFeedback = { viewModel.showFeedback(it) },
                                     onBack = { navController.popBackStack() }

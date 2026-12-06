@@ -50,9 +50,13 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.WbSunny
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -101,10 +105,16 @@ import fr.galaxie.quarrel.camera.FilterService
 import fr.galaxie.quarrel.camera.PhotoFilter
 import fr.galaxie.quarrel.camera.PhotoProcessor
 import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.ui.components.PeerAvatar
+import fr.galaxie.quarrel.ui.components.StreakBadge
+import fr.galaxie.quarrel.ui.components.effectiveStreakCount
+import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
+import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapYellow
 import fr.galaxie.quarrel.ui.theme.SnapYellowInk
+import fr.galaxie.quarrel.ui.theme.WarmCoral
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -124,7 +134,8 @@ fun CameraScreen(
         caption: String,
         includeTimeStamp: Boolean,
         weatherBadgeText: String?,
-        lensStickerBitmap: Bitmap?
+        lensStickerBitmap: Bitmap?,
+        targetAudiencePeerIds: List<String>
     ) -> Unit,
     onSendToPeerChat: (
         peerId: String,
@@ -170,6 +181,22 @@ fun CameraScreen(
     var cameraError by remember { mutableStateOf<String?>(null) }
     var cameraRetryTick by remember { mutableIntStateOf(0) }
     var showPeerPicker by remember { mutableStateOf(false) }
+    var showAudienceDialog by remember { mutableStateOf(false) }
+    var selectedAudiencePeerIds by remember {
+        mutableStateOf(setOfNotNull(targetAudiencePeer?.peerId))
+    }
+
+    LaunchedEffect(targetAudiencePeer?.peerId) {
+        selectedAudiencePeerIds = if (targetAudiencePeer != null) {
+            setOf(targetAudiencePeer.peerId)
+        } else {
+            emptySet()
+        }
+    }
+
+    val selectedAudiencePeers = remember(peers, selectedAudiencePeerIds) {
+        peers.filter { it.peerId in selectedAudiencePeerIds }
+    }
 
     LaunchedEffect(isActive) {
         if (isActive && cameraError != null) {
@@ -272,8 +299,12 @@ fun CameraScreen(
                 selectedLensItem = if (selectedLensItem?.id == item.id) null else item
             },
             canSendToPeer = peers.isNotEmpty(),
-            targetAudiencePeer = targetAudiencePeer,
-            onClearTargetAudience = onClearTargetAudience,
+            selectedAudiencePeers = selectedAudiencePeers,
+            onOpenAudiencePicker = { showAudienceDialog = true },
+            onClearTargetAudience = {
+                selectedAudiencePeerIds = emptySet()
+                onClearTargetAudience()
+            },
             onDiscard = {
                 capturedBitmap = null
                 captionText = ""
@@ -282,18 +313,21 @@ fun CameraScreen(
             },
             onPublishToFeed = {
                 val bmp = capturedBitmap ?: return@PhotoEditorView
+                val targetIds = selectedAudiencePeers.map { it.peerId }
                 onPublishToFeed(
                     bmp,
                     selectedFilter,
                     captionText,
                     includeTimeSticker,
                     effectiveWeather,
-                    effectiveSticker
+                    effectiveSticker,
+                    targetIds
                 )
                 capturedBitmap = null
                 captionText = ""
                 selectedLensItem = null
                 loadedLensBitmap = null
+                selectedAudiencePeerIds = emptySet()
             },
             onOpenPeerSend = { showPeerPicker = true },
             modifier = modifier
@@ -366,45 +400,62 @@ fun CameraScreen(
                 }
             )
         }
-        return
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        if (hasCameraPermission && cameraError == null) {
-            if (isActive) {
-                CameraLivePreview(
-                    lensFacing = lensFacing,
-                    flashEnabled = flashEnabled,
-                    retryTick = cameraRetryTick,
-                    selectedFilter = selectedFilter,
-                    onSelectFilter = { selectedFilter = it },
-                    onFlipCamera = {
-                        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                            CameraSelector.LENS_FACING_FRONT
-                        } else {
-                            CameraSelector.LENS_FACING_BACK
+                if (showAudienceDialog && peers.isNotEmpty()) {
+                    AudiencePickerDialog(
+                        peers = peers,
+                        selectedIds = selectedAudiencePeerIds,
+                        onDismiss = { showAudienceDialog = false },
+                        onConfirm = { nextIds ->
+                            selectedAudiencePeerIds = nextIds
+                            if (nextIds.isEmpty()) onClearTargetAudience()
+                            showAudienceDialog = false
                         }
-                    },
-                    onToggleFlash = { flashEnabled = !flashEnabled },
-                    onPickFromGallery = {
-                        galleryLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    onPhotoCaptured = { bmp ->
-                        capturedBitmap = bmp
-                    },
-                    onCameraError = { err ->
-                        cameraError = err
-                    },
-                    targetAudiencePeer = targetAudiencePeer,
-                    onClearTargetAudience = onClearTargetAudience
-                )
+                    )
+                }
+                return
             }
+
+            Box(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                if (hasCameraPermission && cameraError == null) {
+                    if (isActive) {
+                        CameraLivePreview(
+                            lensFacing = lensFacing,
+                            flashEnabled = flashEnabled,
+                            retryTick = cameraRetryTick,
+                            selectedFilter = selectedFilter,
+                            onSelectFilter = { selectedFilter = it },
+                            onFlipCamera = {
+                                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                                    CameraSelector.LENS_FACING_FRONT
+                                } else {
+                                    CameraSelector.LENS_FACING_BACK
+                                }
+                            },
+                            onToggleFlash = { flashEnabled = !flashEnabled },
+                            onPickFromGallery = {
+                                galleryLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onPhotoCaptured = { bmp ->
+                                capturedBitmap = bmp
+                            },
+                            onCameraError = { err ->
+                                cameraError = err
+                            },
+                            canPickAudience = peers.isNotEmpty(),
+                            selectedAudiencePeers = selectedAudiencePeers,
+                            onOpenAudiencePicker = { showAudienceDialog = true },
+                            onClearTargetAudience = {
+                                selectedAudiencePeerIds = emptySet()
+                                onClearTargetAudience()
+                            }
+                        )
+                    }
         } else {
             Column(
                 modifier = Modifier
@@ -505,6 +556,18 @@ fun CameraScreen(
                 }
             }
         }
+        if (showAudienceDialog && peers.isNotEmpty()) {
+            AudiencePickerDialog(
+                peers = peers,
+                selectedIds = selectedAudiencePeerIds,
+                onDismiss = { showAudienceDialog = false },
+                onConfirm = { nextIds ->
+                    selectedAudiencePeerIds = nextIds
+                    if (nextIds.isEmpty()) onClearTargetAudience()
+                    showAudienceDialog = false
+                }
+            )
+        }
     }
 }
 
@@ -520,7 +583,9 @@ private fun CameraLivePreview(
     onPickFromGallery: () -> Unit,
     onPhotoCaptured: (Bitmap) -> Unit,
     onCameraError: (String) -> Unit,
-    targetAudiencePeer: PeerEntity? = null,
+    canPickAudience: Boolean = false,
+    selectedAudiencePeers: List<PeerEntity> = emptyList(),
+    onOpenAudiencePicker: () -> Unit = {},
     onClearTargetAudience: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -622,13 +687,17 @@ private fun CameraLivePreview(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (targetAudiencePeer != null) {
+            if (selectedAudiencePeers.isNotEmpty()) {
+                val hasGroup = selectedAudiencePeers.any { it.isGroup }
+                val audienceLabel = selectedAudiencePeers.joinToString(", ") { it.displayName }
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = SnapYellow.copy(alpha = 0.92f),
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .padding(end = 8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = canPickAudience, onClick = onOpenAudiencePicker)
                         .testTag("camera_target_audience_banner")
                 ) {
                     Row(
@@ -637,13 +706,13 @@ private fun CameraLivePreview(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = if (targetAudiencePeer.isGroup) Icons.Filled.Group else Icons.Filled.Lock,
+                            imageVector = if (hasGroup) Icons.Filled.Group else Icons.AutoMirrored.Filled.Chat,
                             contentDescription = null,
                             tint = SnapYellowInk,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Amis : ${targetAudiencePeer.displayName}",
+                            text = audienceLabel,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = SnapYellowInk,
@@ -660,6 +729,33 @@ private fun CameraLivePreview(
                                 .clip(CircleShape)
                                 .clickable(onClick = onClearTargetAudience)
                                 .testTag("camera_clear_target_audience")
+                        )
+                    }
+                }
+            } else if (canPickAudience) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.Black.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onOpenAudiencePicker)
+                        .testTag("camera_audience_picker_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Group,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Tous mes amis ▾",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
                         )
                     }
                 }
@@ -821,7 +917,8 @@ private fun PhotoEditorView(
     loadedLensBitmap: Bitmap?,
     onSelectLensItem: (ExternalLensPackItem) -> Unit,
     canSendToPeer: Boolean,
-    targetAudiencePeer: PeerEntity? = null,
+    selectedAudiencePeers: List<PeerEntity> = emptyList(),
+    onOpenAudiencePicker: () -> Unit = {},
     onClearTargetAudience: () -> Unit = {},
     onDiscard: () -> Unit,
     onPublishToFeed: () -> Unit,
@@ -874,12 +971,20 @@ private fun PhotoEditorView(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (targetAudiencePeer != null) {
+            if (selectedAudiencePeers.isNotEmpty()) {
+                val hasGroup = selectedAudiencePeers.any { it.isGroup }
+                val audienceNames = selectedAudiencePeers.joinToString(", ") { it.displayName }
+                val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
+                val streakPeers = selectedAudiencePeers.filter {
+                    effectiveStreakCount(it, todayDay) > 0 || it.lastPeerSnapDay == todayDay
+                }
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = SnapYellow.copy(alpha = 0.94f),
                     modifier = Modifier
                         .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = canSendToPeer, onClick = onOpenAudiencePicker)
                         .testTag("editor_target_audience_banner")
                 ) {
                     Row(
@@ -888,13 +993,13 @@ private fun PhotoEditorView(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = if (targetAudiencePeer.isGroup) Icons.Filled.Group else Icons.Filled.Lock,
+                            imageVector = if (hasGroup) Icons.Filled.Group else Icons.AutoMirrored.Filled.Chat,
                             contentDescription = null,
                             tint = SnapYellowInk,
                             modifier = Modifier.size(15.dp)
                         )
                         Text(
-                            text = "Uniquement pour ${targetAudiencePeer.displayName}",
+                            text = "Pour : $audienceNames",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = SnapYellowInk,
@@ -910,6 +1015,49 @@ private fun PhotoEditorView(
                                 .size(18.dp)
                                 .clip(CircleShape)
                                 .clickable(onClick = onClearTargetAudience)
+                        )
+                    }
+                }
+                if (streakPeers.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.62f)
+                    ) {
+                        Text(
+                            text = "🔥 Entretient ta flamme avec ${streakPeers.joinToString(", ") { it.displayName }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AmberPulse,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            } else if (canSendToPeer) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.Black.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onOpenAudiencePicker)
+                        .testTag("editor_audience_picker_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Group,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Pour : Tous mes amis ▾",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
                         )
                     }
                 }
@@ -1138,18 +1286,23 @@ private fun PhotoEditorView(
                         contentColor = SnapYellowInk
                     )
                 ) {
+                    val hasGroup = selectedAudiencePeers.any { it.isGroup }
                     Icon(
-                        imageVector = if (targetAudiencePeer != null) {
-                            if (targetAudiencePeer.isGroup) Icons.Filled.Group else Icons.Filled.Lock
-                        } else {
-                            Icons.AutoMirrored.Filled.Send
+                        imageVector = when {
+                            selectedAudiencePeers.isEmpty() -> Icons.AutoMirrored.Filled.Send
+                            hasGroup -> Icons.Filled.Group
+                            else -> Icons.AutoMirrored.Filled.Chat
                         },
                         contentDescription = null,
                         modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (targetAudiencePeer != null) "Amis (${targetAudiencePeer.displayName})" else "Publier",
+                        text = when {
+                            selectedAudiencePeers.isEmpty() -> "Publier"
+                            selectedAudiencePeers.size == 1 -> "Amis (${selectedAudiencePeers.first().displayName})"
+                            else -> "Publier (${selectedAudiencePeers.size})"
+                        },
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1158,6 +1311,160 @@ private fun PhotoEditorView(
             }
         }
     }
+}
+
+@Composable
+private fun AudiencePickerDialog(
+    peers: List<PeerEntity>,
+    selectedIds: Set<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (Set<String>) -> Unit
+) {
+    var draftIds by remember(selectedIds) { mutableStateOf(selectedIds) }
+    val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Publier pour…") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Choisis un ou plusieurs chats/groupes, ou partage à tous tes amis.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (draftIds.isEmpty()) SnapYellow.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { draftIds = emptySet() }
+                        .testTag("audience_option_all_friends")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Group,
+                                contentDescription = null,
+                                tint = if (draftIds.isEmpty()) SnapYellow else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Tous mes amis",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Checkbox(
+                            checked = draftIds.isEmpty(),
+                            onCheckedChange = { draftIds = emptySet() },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = SnapYellow,
+                                checkmarkColor = SnapYellowInk
+                            )
+                        )
+                    }
+                }
+
+                peers.forEach { peer ->
+                    val checked = peer.peerId in draftIds
+                    val activeStreak = effectiveStreakCount(peer, todayDay)
+                    val expiringStreak = isStreakExpiringSoon(peer, todayDay)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (checked) SnapBlue.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                draftIds = if (checked) draftIds - peer.peerId else draftIds + peer.peerId
+                            }
+                            .testTag("audience_option_peer_${peer.peerId}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            PeerAvatar(
+                                name = peer.displayName,
+                                peerId = peer.peerId,
+                                size = 34.dp,
+                                isOnline = if (peer.isGroup) null else peer.isOnline,
+                                avatarPath = peer.avatarPath,
+                                isGroup = peer.isGroup
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = peer.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (activeStreak > 0) {
+                                        StreakBadge(
+                                            streakCount = activeStreak,
+                                            isExpiringSoon = expiringStreak
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = if (peer.isGroup) "Groupe" else "Chat privé",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    draftIds = if (checked) draftIds - peer.peerId else draftIds + peer.peerId
+                                },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = SnapYellow,
+                                    checkmarkColor = SnapYellowInk
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(draftIds) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SnapYellow,
+                    contentColor = SnapYellowInk
+                ),
+                modifier = Modifier.testTag("audience_confirm_button")
+            ) {
+                Text("Valider", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Annuler")
+            }
+        }
+    )
 }
 
 @Composable

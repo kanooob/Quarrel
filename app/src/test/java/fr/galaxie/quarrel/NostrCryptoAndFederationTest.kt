@@ -240,4 +240,31 @@ class NostrCryptoAndFederationTest {
         assertTrue(id.notifyFriendPhotos)
         assertTrue(id.notifyFriendRequests)
     }
+
+    @Test
+    fun `photo flame helpers detect active, expiring, and expired streaks accurately`() {
+        val day10 = 10_000L
+        assertEquals(3, fr.galaxie.quarrel.ui.components.effectiveStreakCount(3, day10, day10))
+        assertEquals(3, fr.galaxie.quarrel.ui.components.effectiveStreakCount(3, day10, day10 + 1L))
+        assertEquals(0, fr.galaxie.quarrel.ui.components.effectiveStreakCount(3, day10, day10 + 2L))
+
+        assertFalse(fr.galaxie.quarrel.ui.components.isStreakExpiringSoon(3, day10, day10, day10))
+        assertTrue(fr.galaxie.quarrel.ui.components.isStreakExpiringSoon(3, day10, day10, day10 + 1L))
+        assertFalse(fr.galaxie.quarrel.ui.components.isStreakExpiringSoon(3, day10, day10 + 1L, day10 + 1L))
+        assertFalse(fr.galaxie.quarrel.ui.components.isStreakExpiringSoon(3, day10, day10, day10 + 2L))
+        assertFalse(fr.galaxie.quarrel.ui.components.isStreakExpiringSoon(0, day10, day10, day10 + 1L))
+
+        val dayA = fr.galaxie.quarrel.data.repository.NexoRepository.epochDayLocal(1_760_000_000_000L)
+        val dayB = fr.galaxie.quarrel.data.repository.NexoRepository.epochDayLocal(1_760_000_000_000L + 24L * 60L * 60L * 1000L)
+        assertEquals(dayA + 1L, dayB)
+
+        val post = fr.galaxie.quarrel.data.local.FeedPostEntity(
+            id = "p1",
+            authorId = "a1",
+            authorName = "Camille",
+            caption = "Test",
+            timestamp = 1_000L
+        )
+        assertEquals("[]", post.likedByJson)
+    }
 }

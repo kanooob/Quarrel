@@ -255,7 +255,8 @@ data class FeedPostEntity(
     val authorNostrPubHex: String? = null,
     val isEdited: Boolean = false,
     val audiencePeerId: String? = null,
-    val audienceLabel: String = ""
+    val audienceLabel: String = "",
+    val likedByJson: String = "[]"
 )
 
 @Entity(tableName = "outbox_packets")

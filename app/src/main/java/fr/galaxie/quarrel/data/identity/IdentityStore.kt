@@ -285,6 +285,7 @@ class IdentityStore(private val context: Context) {
     private val keyNostrPub = stringPreferencesKey("nostr_pub_hex")
     private val keyNostrPriv = stringPreferencesKey("nostr_priv_hex")
     private val keyDefaultServersSeeded = booleanPreferencesKey("default_servers_seeded")
+    private val keyPrimalCleanServersMigrated = booleanPreferencesKey("primal_clean_servers_v1")
     private val keyIsOnboarded = booleanPreferencesKey("is_onboarded")
     private val keyNotificationsEnabled = booleanPreferencesKey("notifications_enabled")
 
@@ -1229,7 +1230,18 @@ class IdentityStore(private val context: Context) {
     suspend fun markDefaultServersSeeded() {
         context.identityDataStore.edit { prefs ->
             prefs[keyDefaultServersSeeded] = true
+            prefs[keyPrimalCleanServersMigrated] = true
             syncActiveRecordIntoSavedList(prefs)
+        }
+    }
+
+    suspend fun hasMigratedPrimalCleanServers(): Boolean {
+        return context.identityDataStore.data.first()[keyPrimalCleanServersMigrated] ?: false
+    }
+
+    suspend fun markPrimalCleanServersMigrated() {
+        context.identityDataStore.edit { prefs ->
+            prefs[keyPrimalCleanServersMigrated] = true
         }
     }
 

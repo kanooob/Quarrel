@@ -97,6 +97,7 @@ import fr.galaxie.quarrel.ui.theme.SnapYellow
 import fr.galaxie.quarrel.ui.theme.SnapYellowInk
 import fr.galaxie.quarrel.ui.theme.WarmCoral
 import kotlinx.coroutines.delay
+import org.json.JSONArray
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -121,6 +122,7 @@ fun FeedScreen(
     onDeletePost: (String) -> Unit,
     onReplyToPost: (FeedPostEntity, PeerEntity?) -> Unit,
     onOpenPeerProfile: (PeerEntity) -> Unit,
+    onOpenChat: ((String) -> Unit)? = null,
     onBlockPeer: (String) -> Unit = {},
     onAcceptPendingRequest: (PeerInvitePayload) -> Unit,
     onDismissPendingRequest: (String) -> Unit,
@@ -443,6 +445,8 @@ fun FeedScreen(
                         isMine = isMine,
                         isSelfOnline = isSelfOnline,
                         peer = peer,
+                        allPeers = peers,
+                        myIdentity = identity,
                         showActivity = showActivity,
                         myAvatarPath = identity?.avatarPath,
                         onToggleLike = { onToggleLike(post.id) },
@@ -465,6 +469,7 @@ fun FeedScreen(
                                 onOpenPeerProfile(peer)
                             }
                         },
+                        onOpenChat = onOpenChat,
                         onBlockAuthor = {
                             if (peer != null) {
                                 peerToBlock = peer
@@ -804,6 +809,8 @@ private fun FeedPostCard(
     isMine: Boolean,
     isSelfOnline: Boolean,
     peer: PeerEntity?,
+    allPeers: List<PeerEntity>,
+    myIdentity: LocalIdentity?,
     showActivity: Boolean,
     myAvatarPath: String?,
     onToggleLike: () -> Unit,
@@ -812,6 +819,7 @@ private fun FeedPostCard(
     onAvatarClick: () -> Unit,
     onReplyWithPost: () -> Unit,
     onOpenPeerProfile: () -> Unit,
+    onOpenChat: ((String) -> Unit)? = null,
     onBlockAuthor: () -> Unit,
     onImageClick: (Any) -> Unit
 ) {
@@ -892,14 +900,45 @@ private fun FeedPostCard(
                                 modifier = Modifier.padding(top = 2.dp)
                             )
                         }
-                        if (post.audienceLabel.isNotBlank() || !post.audiencePeerId.isNullOrBlank()) {
-                            val audienceText = post.audienceLabel.ifBlank { "Visibilité restreinte" }
-                            val isGroupAudience = audienceText.contains("groupe", ignoreCase = true)
+                        val audienceIds = remember(post.audiencePeerId) {
+                            post.audiencePeerId
+                                ?.split(",")
+                                ?.map { it.trim() }
+                                ?.filter { it.isNotBlank() }
+                                .orEmpty()
+                        }
+                        val targetedPeers = remember(audienceIds, allPeers) {
+                            audienceIds.mapNotNull { id -> allPeers.find { it.peerId == id } }
+                        }
+                        val cleanedAudienceLabel = remember(post.audienceLabel) {
+                            post.audienceLabel
+                                .removePrefix("Uniquement : groupe ")
+                                .removePrefix("Uniquement : ")
+                                .trim()
+                                .takeIf { it != "Uniquement pour toi" }
+                                .orEmpty()
+                        }
+                        if (audienceIds.isNotEmpty() || cleanedAudienceLabel.isNotBlank()) {
+                            val audienceText = when {
+                                targetedPeers.isNotEmpty() -> targetedPeers.joinToString(", ") { it.displayName }
+                                cleanedAudienceLabel.isNotBlank() -> cleanedAudienceLabel
+                                else -> "Discussion privée"
+                            }
+                            val isGroupAudience = targetedPeers.any { it.isGroup } ||
+                                post.audienceLabel.contains("groupe", ignoreCase = true) ||
+                                audienceIds.any { it.startsWith("group_") }
+                            val singleTargetChatId = targetedPeers.singleOrNull()?.peerId
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = SnapYellow.copy(alpha = 0.16f),
                                 modifier = Modifier
                                     .padding(top = 3.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .let { m ->
+                                        if (singleTargetChatId != null && onOpenChat != null) {
+                                            m.clickable { onOpenChat(singleTargetChatId) }
+                                        } else m
+                                    }
                                     .testTag("feed_post_audience_badge_${post.id}")
                             ) {
                                 Row(
@@ -908,8 +947,8 @@ private fun FeedPostCard(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (isGroupAudience) Icons.Filled.Group else Icons.Filled.Lock,
-                                        contentDescription = "Visibilité restreinte",
+                                        imageVector = if (isGroupAudience) Icons.Filled.Group else Icons.AutoMirrored.Filled.Chat,
+                                        contentDescription = "Chat cible : $audienceText",
                                         tint = SnapYellow,
                                         modifier = Modifier.size(12.dp)
                                     )
@@ -1094,6 +1133,41 @@ private fun FeedPostCard(
                             text = if (post.likesCount > 0) "${post.likesCount}" else "J’aime",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (post.isLikedByMe) SnapPink else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    val likedNames = remember(post.likedByJson, allPeers, myIdentity) {
+                        val arr = runCatching { JSONArray(post.likedByJson) }.getOrNull() ?: return@remember emptyList()
+                        val myIds = setOfNotNull(
+                            "me",
+                            myIdentity?.peerId,
+                            myIdentity?.nostrPublicKeyHex?.lowercase()
+                        )
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val actor = arr.optString(i).trim()
+                                if (actor.isBlank()) continue
+                                val label = when {
+                                    actor.lowercase() in myIds -> "Moi"
+                                    else -> allPeers.find {
+                                        !it.isGroup && (
+                                            it.peerId == actor ||
+                                                it.nostrPubHex.equals(actor, ignoreCase = true)
+                                            )
+                                    }?.displayName
+                                }
+                                if (!label.isNullOrBlank() && label !in this) add(label)
+                            }
+                        }
+                    }
+                    if (likedNames.isNotEmpty()) {
+                        Text(
+                            text = "♥ ${likedNames.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                     }
 

@@ -16,7 +16,7 @@ import java.util.concurrent.ConcurrentHashMap
         OutboxPacketEntity::class,
         ServerEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class NexoDatabase : RoomDatabase() {
@@ -135,6 +135,12 @@ abstract class NexoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE feed_posts ADD COLUMN likedByJson TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+
         fun getInstance(context: Context, dbName: String = "nexo_p2p.db"): NexoDatabase {
             val safeName = dbName.trim().ifBlank { "nexo_p2p.db" }
             return instances[safeName] ?: synchronized(this) {
@@ -151,7 +157,8 @@ abstract class NexoDatabase : RoomDatabase() {
                         MIGRATION_5_6,
                         MIGRATION_6_7,
                         MIGRATION_7_8,
-                        MIGRATION_8_9
+                        MIGRATION_8_9,
+                        MIGRATION_9_10
                     )
                     .build()
                     .also { instances[safeName] = it }

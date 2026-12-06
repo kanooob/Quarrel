@@ -5,11 +5,15 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import fr.galaxie.quarrel.crypto.NostrCrypto
 import fr.galaxie.quarrel.data.identity.BiometricLockHelper
+import fr.galaxie.quarrel.data.identity.IdentityStore
 import fr.galaxie.quarrel.data.local.ChatMessageEntity
 import fr.galaxie.quarrel.data.local.FeedPostEntity
 import fr.galaxie.quarrel.data.local.NexoDatabase
 import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.federation.NostrRelayClient
+import fr.galaxie.quarrel.ui.components.effectiveStreakCount
+import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -262,5 +266,93 @@ class ExampleRobolectricTest {
             put("created_at", giftWrap.createdAt + 1L)
         }
         assertNull(NostrCrypto.unwrapGiftWrap(bob.privateKeyHex, tamperedJson))
+    }
+
+    @Test
+    fun `photo-only flame streaks, synced likes, and primal public relay defaults work properly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val identityStore = IdentityStore(context)
+        val db = NexoDatabase.getInstance(context, identityStore.currentDbName)
+        val repository = NexoRepository(context, db, identityStore)
+
+        runBlocking {
+            val identity = repository.getOrCreateIdentity()
+            repository.ensureDefaultFreeEncryptedServersSeeded()
+
+            // Verify Primal Public Relay is seeded and enabled without Gratuit/E2EE labels
+            val servers = repository.getAllServersOnce()
+            val primal = servers.find { it.url == "wss://relay.primal.net" }
+            assertNotNull(primal)
+            assertEquals("Primal Public Relay", primal?.name)
+            assertTrue(primal?.enabled == true)
+            assertTrue(servers.none { it.name.contains("Gratuit", ignoreCase = true) || it.name.contains("E2EE", ignoreCase = true) })
+
+            // Verify photo-only streak rules
+            val peer = PeerEntity(
+                peerId = "streak_friend",
+                displayName = "Camille",
+                publicKeyBase64 = "pk_streak",
+                isApproved = true
+            )
+            db.peerDao().upsertPeer(peer)
+
+            val day1Ms = 1_760_000_000_000L
+            val day2Ms = day1Ms + 24L * 60L * 60L * 1000L
+            val day1 = NexoRepository.epochDayLocal(day1Ms)
+            val day2 = NexoRepository.epochDayLocal(day2Ms)
+
+            // Plain text activity must NOT increment or start a streak
+            repository.updateStreakForActivity("streak_friend", isFromMe = true, timestampMillis = day1Ms, isPhoto = false)
+            repository.updateStreakForActivity("streak_friend", isFromMe = false, timestampMillis = day1Ms, isPhoto = false)
+            var updated = db.peerDao().getPeerById("streak_friend")!!
+            assertEquals(0, updated.streakCount)
+            assertEquals(0L, updated.lastMySnapDay)
+            assertEquals(0L, updated.lastPeerSnapDay)
+
+            // Mutual photos on day1 and day2 build streak to 2
+            repository.updateStreakForActivity("streak_friend", isFromMe = true, timestampMillis = day1Ms, isPhoto = true)
+            repository.updateStreakForActivity("streak_friend", isFromMe = false, timestampMillis = day1Ms, isPhoto = true)
+            updated = db.peerDao().getPeerById("streak_friend")!!
+            assertEquals(1, updated.streakCount)
+            assertEquals(day1, updated.streakUpdatedDay)
+            assertTrue(isStreakExpiringSoon(updated, day2))
+            assertEquals(1, effectiveStreakCount(updated, day2))
+            assertEquals(0, effectiveStreakCount(updated, day2 + 1L))
+
+            repository.updateStreakForActivity("streak_friend", isFromMe = true, timestampMillis = day2Ms, isPhoto = true)
+            repository.updateStreakForActivity("streak_friend", isFromMe = false, timestampMillis = day2Ms, isPhoto = true)
+            updated = db.peerDao().getPeerById("streak_friend")!!
+            assertEquals(2, updated.streakCount)
+            assertEquals(day2, updated.streakUpdatedDay)
+            assertFalse(isStreakExpiringSoon(updated, day2))
+
+            // Verify toggleLike + applyRemotePostLike sync state
+            val postId = "post_sync_like"
+            db.feedPostDao().insertPost(
+                FeedPostEntity(
+                    id = postId,
+                    authorId = identity.peerId,
+                    authorName = identity.displayName,
+                    caption = "Coucher de soleil",
+                    timestamp = day2Ms
+                )
+            )
+            val toggleRes = repository.toggleLike(postId)
+            assertNotNull(toggleRes)
+            assertTrue(toggleRes!!.second)
+            assertEquals(1, toggleRes.first.likesCount)
+
+            repository.applyRemotePostLike(postId, actorKey = "abcdef123456", liked = true)
+            // Re-applying same remote actor does not double count
+            repository.applyRemotePostLike(postId, actorKey = "abcdef123456", liked = true)
+            var post = db.feedPostDao().getPostById(postId)!!
+            assertEquals(2, post.likesCount)
+            assertTrue(post.isLikedByMe)
+
+            repository.applyRemotePostLike(postId, actorKey = "abcdef123456", liked = false)
+            post = db.feedPostDao().getPostById(postId)!!
+            assertEquals(1, post.likesCount)
+            assertTrue(post.isLikedByMe)
+        }
     }
 }

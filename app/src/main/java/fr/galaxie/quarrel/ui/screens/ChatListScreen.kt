@@ -65,17 +65,21 @@ import fr.galaxie.quarrel.data.local.ChatMessageEntity
 import fr.galaxie.quarrel.data.local.DeliveryStatus
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.ServerEntity
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.p2p.P2pStatus
 import fr.galaxie.quarrel.p2p.PeerInvitePayload
 import fr.galaxie.quarrel.ui.components.DiscreetServerStatusBadge
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.StreakBadge
+import fr.galaxie.quarrel.ui.components.effectiveStreakCount
 import fr.galaxie.quarrel.ui.components.formatElapsedSince
+import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapPink
 import fr.galaxie.quarrel.ui.theme.SnapYellow
 import fr.galaxie.quarrel.ui.theme.SnapYellowInk
+import fr.galaxie.quarrel.ui.theme.WarmCoral
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -131,6 +135,7 @@ fun ChatListScreen(
 
     val showStreaksAndScore = identity?.showStreaksAndScore ?: true
     val showActivityStatus = identity?.shareActivityStatus ?: true
+    val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -163,7 +168,13 @@ fun ChatListScreen(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(onClick = onOpenProfile)
+                                .minimumInteractiveComponentSize()
+                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                                .testTag("chat_header_profile_button")
                         ) {
                             if (identity != null) {
                                 PeerAvatar(
@@ -172,8 +183,7 @@ fun ChatListScreen(
                                     size = 38.dp,
                                     isOnline = isSelfOnline,
                                     presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
-                                    avatarPath = identity.avatarPath,
-                                    onClick = onOpenProfile
+                                    avatarPath = identity.avatarPath
                                 )
                             }
                             Column(modifier = Modifier.weight(1f, fill = false)) {
@@ -389,6 +399,7 @@ fun ChatListScreen(
                         ChatPeerRowCard(
                             peer = peer,
                             latestMessage = latest,
+                            todayDay = todayDay,
                             showStreaks = showStreaksAndScore,
                             showActivity = showActivityStatus,
                             onClick = { onSelectPeer(peer.peerId) },
@@ -408,6 +419,7 @@ fun ChatListScreen(
 private fun ChatPeerRowCard(
     peer: PeerEntity,
     latestMessage: ChatMessageEntity?,
+    todayDay: Long,
     showStreaks: Boolean,
     showActivity: Boolean,
     onClick: () -> Unit,
@@ -416,6 +428,8 @@ private fun ChatPeerRowCard(
 ) {
     val hasUnread = peer.unreadCount > 0
     val isUnreadPhoto = hasUnread && latestMessage != null && !latestMessage.isDeleted && latestMessage.imagePath != null
+    val activeStreak = effectiveStreakCount(peer, todayDay)
+    val expiringStreak = isStreakExpiringSoon(peer, todayDay)
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -460,8 +474,11 @@ private fun ChatPeerRowCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (showStreaks && peer.streakCount > 0) {
-                        StreakBadge(streakCount = peer.streakCount)
+                    if (showStreaks && activeStreak > 0) {
+                        StreakBadge(
+                            streakCount = activeStreak,
+                            isExpiringSoon = expiringStreak
+                        )
                     }
                     if (showActivity && !peer.isGroup && peer.activityType.isNotBlank()) {
                         Text(
@@ -591,14 +608,17 @@ private fun ChatPeerRowCard(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                            .background(
+                                if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                            )
                             .minimumInteractiveComponentSize()
                             .testTag("chat_quick_camera_${peer.peerId}")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.CameraAlt,
                             contentDescription = "Envoyer une photo",
-                            tint = SnapYellow,
+                            tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
                             modifier = Modifier.size(17.dp)
                         )
                     }

@@ -378,6 +378,9 @@ class FederationManager(
                                                 }
                                             }
                                         } else {
+                                            if (nxType == "like_post" && !isMine && existingPeer?.isApproved != true) {
+                                                continue
+                                            }
                                             if (!isMine && existingPeer == null) {
                                                 val reqName = json.optString("name", "")
                                                     .ifBlank { json.optString("authorName", "") }
@@ -423,17 +426,29 @@ class FederationManager(
                                                 val audienceType = json.optString("audienceType", "")
                                                 val audienceId = json.optString("audienceId", "")
                                                 val rawAudienceLabel = json.optString("audienceLabel", "")
+                                                    .removePrefix("Uniquement : groupe ")
+                                                    .removePrefix("Uniquement : ")
+                                                    .trim()
                                                 val resolvedAudiencePeerId = when {
                                                     audienceType == "group" && audienceId.isNotBlank() -> audienceId
-                                                    !isMine && audienceType == "peer" -> existingPeer?.peerId
+                                                    !isMine && (audienceType == "peer" || audienceType == "multi") -> existingPeer?.peerId
                                                     isMine && audienceType == "peer" && audienceId.isNotBlank() ->
                                                         repository.getPeerByNostrPubHex(audienceId)?.peerId ?: audienceId
+                                                    isMine && audienceType == "multi" && audienceId.isNotBlank() -> audienceId
                                                     else -> null
                                                 }
+                                                val resolvedGroupPeer = if (audienceType == "group" && audienceId.isNotBlank()) {
+                                                    repository.getPeerById(audienceId)
+                                                } else null
                                                 val resolvedAudienceLabel = when {
-                                                    audienceType == "group" -> rawAudienceLabel.ifBlank { "Uniquement pour ce groupe" }
-                                                    !isMine && audienceType == "peer" -> "Uniquement pour toi"
-                                                    isMine && audienceType == "peer" -> rawAudienceLabel.ifBlank { "Partage ciblé" }
+                                                    audienceType == "group" -> resolvedGroupPeer?.displayName
+                                                        ?: rawAudienceLabel.ifBlank { "Groupe" }
+                                                    !isMine && (audienceType == "peer" || audienceType == "multi") ->
+                                                        existingPeer?.displayName ?: authorName
+                                                    isMine && (audienceType == "peer" || audienceType == "multi") ->
+                                                        rawAudienceLabel.ifBlank {
+                                                            repository.getPeerByNostrPubHex(audienceId)?.displayName ?: "Privé"
+                                                        }
                                                     else -> ""
                                                 }
                                                 val imgB64 = json.optString("img", "")
@@ -647,6 +662,18 @@ class FederationManager(
                                                     }
                                                 }
                                             }
+                                            "like_post" -> {
+                                                val targetId = json.optString("targetId", "")
+                                                val liked = json.optBoolean("liked", true)
+                                                val actorKey = if (isMine) {
+                                                    me.nostrPublicKeyHex.ifBlank { me.peerId }.lowercase()
+                                                } else {
+                                                    item.senderPubHex.lowercase()
+                                                }
+                                                if (targetId.isNotBlank()) {
+                                                    repository.applyRemotePostLike(targetId, actorKey, liked)
+                                                }
+                                            }
                                             "delete" -> {
                                                 val targetId = json.optString("targetId", "")
                                                 if (targetId.isNotBlank()) {
@@ -779,14 +806,14 @@ class FederationManager(
 
     /**
      * Encrypts and stores a photo/post privately on configured servers ONLY for approved friends
-     * who are allowed to view photos (`allowPhotos == true`).
+     * who are allowed to view photos (`allowPhotos == true`), or a targeted subset of friends/groups.
      */
     suspend fun publishPrivatePostToServers(
         postId: String,
         caption: String,
         imageBytes: ByteArray?,
         filterName: String?,
-        targetAudiencePeer: PeerEntity? = null
+        targetAudiencePeers: List<PeerEntity> = emptyList()
     ): Int = withContext(Dispatchers.IO) {
         val me = repository.getOrCreateIdentity()
         val enabled = repository.getEnabledServersOnce()
@@ -801,22 +828,26 @@ class FederationManager(
         val imgB64 = compactImageBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: ""
 
         var serversReached = 0
+        val distinctTargets = targetAudiencePeers.distinctBy { it.peerId }
 
         if (nostrRelays.isNotEmpty() && me.nostrPrivateKeyHex.isNotBlank()) {
+            val single = distinctTargets.singleOrNull()
             val audienceType = when {
-                targetAudiencePeer == null -> ""
-                targetAudiencePeer.isGroup -> "group"
-                else -> "peer"
+                distinctTargets.isEmpty() -> ""
+                single != null && single.isGroup -> "group"
+                single != null -> "peer"
+                else -> "multi"
             }
             val audienceId = when {
-                targetAudiencePeer == null -> ""
-                targetAudiencePeer.isGroup -> targetAudiencePeer.peerId
-                else -> targetAudiencePeer.nostrPubHex ?: targetAudiencePeer.peerId
+                distinctTargets.isEmpty() -> ""
+                single != null && single.isGroup -> single.peerId
+                single != null -> single.nostrPubHex ?: single.peerId
+                else -> distinctTargets.joinToString(",") { it.peerId }
             }
-            val audienceLabel = when {
-                targetAudiencePeer == null -> ""
-                targetAudiencePeer.isGroup -> "Uniquement : groupe ${targetAudiencePeer.displayName}"
-                else -> "Uniquement : ${targetAudiencePeer.displayName}"
+            val audienceLabel = if (distinctTargets.isNotEmpty()) {
+                distinctTargets.joinToString(", ") { it.displayName }
+            } else {
+                ""
             }
 
             val innerJson = JSONObject().apply {
@@ -836,12 +867,17 @@ class FederationManager(
                 }
             }.toString()
 
-            val targetFriendHexes = when {
-                targetAudiencePeer == null -> photoPeers.mapNotNull { it.nostrPubHex }
-                targetAudiencePeer.isGroup -> repository.extractGroupMemberHexes(targetAudiencePeer)
-                    .filter { it.lowercase() !in blockedHexes }
-                targetAudiencePeer.isBlocked -> emptyList()
-                else -> listOfNotNull(targetAudiencePeer.nostrPubHex)
+            val targetFriendHexes = if (distinctTargets.isEmpty()) {
+                photoPeers.mapNotNull { it.nostrPubHex }
+            } else {
+                distinctTargets.flatMap { target ->
+                    when {
+                        target.isBlocked -> emptyList()
+                        target.isGroup -> repository.extractGroupMemberHexes(target)
+                            .filter { it.lowercase() !in blockedHexes }
+                        else -> listOfNotNull(target.nostrPubHex)
+                    }
+                }
             }
             val recipientKeys = (targetFriendHexes + me.nostrPublicKeyHex)
                 .filter { it.isNotBlank() }
@@ -863,7 +899,7 @@ class FederationManager(
             }
         }
 
-        if (targetAudiencePeer == null) {
+        if (distinctTargets.isEmpty()) {
             for (server in mastodonServers) {
                 val token = server.accessToken ?: continue
                 val mediaIds = mutableListOf<String>()
@@ -880,6 +916,74 @@ class FederationManager(
 
         serversReached
     }
+
+    suspend fun broadcastPostLikeToServers(post: fr.galaxie.quarrel.data.local.FeedPostEntity, liked: Boolean) =
+        withContext(Dispatchers.IO) {
+            val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+            if (relays.isEmpty()) return@withContext
+            val me = repository.getOrCreateIdentity()
+            if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+
+            val blockedHexes = repository.getBlockedPeersOnce().mapNotNull { it.nostrPubHex?.lowercase() }.toSet()
+            val payload = JSONObject().apply {
+                put("nx", "like_post")
+                put("targetId", post.id)
+                put("liked", liked)
+                put("ts", System.currentTimeMillis())
+            }.toString()
+
+            val targetHexes = mutableListOf<String>()
+            val audienceIds = post.audiencePeerId
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
+
+            if (audienceIds.isEmpty()) {
+                repository.getApprovedServerPeersOnce()
+                    .mapNotNull { it.nostrPubHex }
+                    .forEach { targetHexes.add(it) }
+                post.authorNostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+            } else {
+                val isMine = post.authorId == me.peerId ||
+                    post.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+                if (isMine) {
+                    for (id in audienceIds) {
+                        val p = repository.getPeerById(id) ?: repository.getPeerByNostrPubHex(id)
+                        if (p != null && !p.isBlocked) {
+                            if (p.isGroup) {
+                                targetHexes.addAll(repository.extractGroupMemberHexes(p))
+                            } else {
+                                p.nostrPubHex?.let { targetHexes.add(it) }
+                            }
+                        }
+                    }
+                } else {
+                    val firstPeer = repository.getPeerById(audienceIds.first())
+                    if (firstPeer != null && firstPeer.isGroup && !firstPeer.isBlocked) {
+                        targetHexes.addAll(repository.extractGroupMemberHexes(firstPeer))
+                    }
+                    post.authorNostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+                }
+            }
+
+            val recipientKeys = (targetHexes
+                .filter { it.isNotBlank() && it.lowercase() !in blockedHexes } + me.nostrPublicKeyHex)
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+
+            for (recipientHex in recipientKeys) {
+                val ev = NostrCrypto.createGiftWrappedEvent(
+                    senderPrivHex = me.nostrPrivateKeyHex,
+                    recipientPubHex = recipientHex,
+                    content = payload,
+                    rumorTags = listOf(listOf("p", recipientHex))
+                )
+                for (relay in relays) {
+                    nostrClient.publishEvent(relay.url, ev)
+                }
+            }
+        }
 
     suspend fun broadcastEditPostToServers(postId: String, newCaption: String) =
         withContext(Dispatchers.IO) {
@@ -912,7 +1016,7 @@ class FederationManager(
 
     suspend fun broadcastDeletePostToServers(
         postId: String,
-        targetAudiencePeer: PeerEntity? = null
+        targetAudiencePeers: List<PeerEntity> = emptyList()
     ) = withContext(Dispatchers.IO) {
         val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
         if (relays.isEmpty()) return@withContext
@@ -924,10 +1028,13 @@ class FederationManager(
             put("targetId", postId)
             put("ts", System.currentTimeMillis())
         }.toString()
-        val targetFriendHexes = when {
-            targetAudiencePeer == null -> photoPeers.mapNotNull { it.nostrPubHex }
-            targetAudiencePeer.isGroup -> repository.extractGroupMemberHexes(targetAudiencePeer)
-            else -> listOfNotNull(targetAudiencePeer.nostrPubHex)
+        val targetFriendHexes = if (targetAudiencePeers.isEmpty()) {
+            photoPeers.mapNotNull { it.nostrPubHex }
+        } else {
+            targetAudiencePeers.flatMap { target ->
+                if (target.isGroup) repository.extractGroupMemberHexes(target)
+                else listOfNotNull(target.nostrPubHex)
+            }
         }
         val recipientKeys = (targetFriendHexes + me.nostrPublicKeyHex)
             .filter { it.isNotBlank() }

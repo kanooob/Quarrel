@@ -1530,19 +1530,19 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun publishTextPost(
         caption: String,
-        targetAudiencePeerId: String? = null
+        targetAudiencePeerIds: List<String> = emptyList()
     ) {
         if (caption.isBlank()) return
         viewModelScope.launch {
             val cleaned = caption.trim()
             val hasServers = repository.getEnabledServersOnce().isNotEmpty()
-            val targetPeer = targetAudiencePeerId?.let { repository.getPeerById(it) }
+            val targetPeers = targetAudiencePeerIds.distinct().mapNotNull { repository.getPeerById(it) }
             val (post, _) = repository.createLocalOrP2pFeedPost(
                 caption = cleaned,
                 imageBytes = null,
                 filterName = null,
                 sourceType = if (hasServers) PostSourceType.NOSTR else PostSourceType.P2P,
-                targetAudiencePeer = targetPeer
+                targetAudiencePeers = targetPeers
             )
             p2pEngine.syncWithAllPeers()
             val srvCount = if (hasServers) {
@@ -1551,11 +1551,11 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                     caption = cleaned,
                     imageBytes = null,
                     filterName = null,
-                    targetAudiencePeer = targetPeer
+                    targetAudiencePeers = targetPeers
                 )
             } else 0
             _feedbackMessage.value = when {
-                targetPeer != null -> "Partagé uniquement pour ${targetPeer.displayName}"
+                targetPeers.isNotEmpty() -> "Partagé pour ${targetPeers.joinToString(", ") { it.displayName }}"
                 srvCount > 0 -> "Partagé avec tes amis !"
                 else -> "Partagé pour tes amis"
             }
@@ -1569,7 +1569,7 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         includeTimestampSticker: Boolean,
         weatherBadgeText: String? = null,
         lensStickerBitmap: Bitmap? = null,
-        targetAudiencePeerId: String? = null,
+        targetAudiencePeerIds: List<String> = emptyList(),
         onPublished: () -> Unit
     ) {
         viewModelScope.launch {
@@ -1585,13 +1585,13 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
             val filterLabel = if (filter == PhotoFilter.ORIGINAL) null else filter.label
             val cleaned = caption.trim()
             val hasServers = repository.getEnabledServersOnce().isNotEmpty()
-            val targetPeer = targetAudiencePeerId?.let { repository.getPeerById(it) }
+            val targetPeers = targetAudiencePeerIds.distinct().mapNotNull { repository.getPeerById(it) }
             val (post, _) = repository.createLocalOrP2pFeedPost(
                 caption = cleaned,
                 imageBytes = jpegBytes,
                 filterName = filterLabel,
                 sourceType = if (hasServers) PostSourceType.NOSTR else PostSourceType.P2P,
-                targetAudiencePeer = targetPeer
+                targetAudiencePeers = targetPeers
             )
             p2pEngine.syncWithAllPeers()
             val srvCount = if (hasServers) {
@@ -1600,12 +1600,12 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                     caption = cleaned,
                     imageBytes = jpegBytes,
                     filterName = filterLabel,
-                    targetAudiencePeer = targetPeer
+                    targetAudiencePeers = targetPeers
                 )
             } else 0
 
             _feedbackMessage.value = when {
-                targetPeer != null -> "Photo partagée uniquement pour ${targetPeer.displayName} !"
+                targetPeers.isNotEmpty() -> "Photo partagée pour ${targetPeers.joinToString(", ") { it.displayName }} !"
                 srvCount > 0 -> "Photo partagée avec tes amis !"
                 else -> "Photo partagée pour tes amis !"
             }
@@ -1641,7 +1641,29 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleLike(postId: String) {
         viewModelScope.launch {
-            repository.toggleLike(postId)
+            val (updatedPost, liked) = repository.toggleLike(postId) ?: return@launch
+            val ctrlPayload = JSONObject().apply {
+                put("ctrl", "like_post")
+                put("targetId", postId)
+                put("liked", liked)
+            }
+            val audienceIds = updatedPost.audiencePeerId
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
+            val p2pPeers = repository.getAllPeersOnce()
+            for (peer in p2pPeers) {
+                if (peer.isApproved && !peer.isBlocked && !peer.isGroup && peer.publicKeyBase64.isNotBlank()) {
+                    val allowed = audienceIds.isEmpty() ||
+                        peer.peerId in audienceIds ||
+                        peer.peerId == updatedPost.authorId
+                    if (allowed) {
+                        p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload)
+                    }
+                }
+            }
+            federationManager.broadcastPostLikeToServers(updatedPost, liked)
         }
     }
 
@@ -1678,8 +1700,13 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                     p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload)
                 }
             }
-            val audiencePeer = existing?.audiencePeerId?.let { repository.getPeerById(it) }
-            federationManager.broadcastDeletePostToServers(postId, audiencePeer)
+            val audiencePeers = existing?.audiencePeerId
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.mapNotNull { repository.getPeerById(it) }
+                .orEmpty()
+            federationManager.broadcastDeletePostToServers(postId, audiencePeers)
             _feedbackMessage.value = "Publication supprimée"
         }
     }
