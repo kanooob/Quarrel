@@ -1314,7 +1314,7 @@ private fun PhotoEditorView(
 }
 
 @Composable
-private fun AudiencePickerDialog(
+internal fun AudiencePickerDialog(
     peers: List<PeerEntity>,
     selectedIds: Set<String>,
     onDismiss: () -> Unit,

@@ -69,6 +69,7 @@ import androidx.core.location.LocationManagerCompat
 import fr.galaxie.quarrel.data.identity.LocalIdentity
 import fr.galaxie.quarrel.data.local.ActivityType
 import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.ui.components.GlobePin
 import fr.galaxie.quarrel.ui.components.PeerAvatar
 import fr.galaxie.quarrel.ui.components.WorldGlobeView
@@ -168,8 +169,11 @@ fun MapGlobeScreen(
     }
 
     val friendPins = remember(peers, identity) {
+        val now = System.currentTimeMillis()
         buildList {
-            if (identity.shareLocation && identity.myLatitude != null && identity.myLongitude != null) {
+            val myLocFresh = identity.myLocationUpdatedAt == 0L ||
+                (now - identity.myLocationUpdatedAt) < NexoRepository.LOCATION_TTL_MS
+            if (identity.shareLocation && myLocFresh && identity.myLatitude != null && identity.myLongitude != null) {
                 add(
                     GlobePin(
                         id = identity.peerId,
@@ -185,7 +189,12 @@ fun MapGlobeScreen(
                     )
                 )
             }
-            peers.filter { !it.isGroup && it.latitude != null && it.longitude != null }.forEach { peer ->
+            peers.filter { peer ->
+                !peer.isGroup &&
+                    peer.latitude != null &&
+                    peer.longitude != null &&
+                    (peer.locationUpdatedAt == 0L || (now - peer.locationUpdatedAt) < NexoRepository.LOCATION_TTL_MS)
+            }.forEach { peer ->
                 add(
                     GlobePin(
                         id = peer.peerId,
@@ -246,7 +255,7 @@ fun MapGlobeScreen(
                         peerId = identity.peerId,
                         size = 40.dp,
                         isOnline = isSelfOnline,
-                        presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                        presenceStatus = if (isSelfOnline) "online" else "offline",
                         avatarPath = identity.avatarPath,
                         onClick = onOpenProfile
                     )
@@ -589,8 +598,12 @@ fun MapGlobeScreen(
         }
 
         val friendsWithLoc = remember(peers) {
+            val now = System.currentTimeMillis()
             peers.filter { !it.isGroup }
-                .sortedByDescending { it.latitude != null }
+                .sortedByDescending {
+                    it.latitude != null &&
+                        (it.locationUpdatedAt == 0L || (now - it.locationUpdatedAt) < NexoRepository.LOCATION_TTL_MS)
+                }
         }
         if (friendsWithLoc.isNotEmpty()) {
             LazyRow(
@@ -602,7 +615,9 @@ fun MapGlobeScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(friendsWithLoc, key = { it.peerId }) { friend ->
-                    val hasLoc = friend.latitude != null && friend.longitude != null
+                    val hasLoc = friend.latitude != null &&
+                        friend.longitude != null &&
+                        (friend.locationUpdatedAt == 0L || (System.currentTimeMillis() - friend.locationUpdatedAt) < NexoRepository.LOCATION_TTL_MS)
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),

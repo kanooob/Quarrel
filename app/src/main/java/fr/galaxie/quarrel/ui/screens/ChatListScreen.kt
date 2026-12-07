@@ -187,7 +187,7 @@ fun ChatListScreen(
                                     peerId = identity.peerId,
                                     size = 38.dp,
                                     isOnline = isSelfOnline,
-                                    presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                    presenceStatus = if (isSelfOnline) "online" else "offline",
                                     avatarPath = identity.avatarPath
                                 )
                             }
@@ -494,7 +494,7 @@ private fun ChatPeerRowCard(
                 peerId = peer.peerId,
                 size = 42.dp,
                 isOnline = if (peer.isGroup) null else peer.isOnline,
-                presenceStatus = if (peer.isGroup) null else peer.presenceStatus.ifBlank { if (peer.isOnline) "online" else "offline" },
+                presenceStatus = if (peer.isGroup) null else if (peer.isOnline) "online" else "offline",
                 avatarPath = peer.avatarPath,
                 isGroup = peer.isGroup,
                 onClick = onAvatarClick

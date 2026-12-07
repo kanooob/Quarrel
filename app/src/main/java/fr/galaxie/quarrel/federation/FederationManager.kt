@@ -5,19 +5,25 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import fr.galaxie.quarrel.crypto.HandleCodec
 import fr.galaxie.quarrel.crypto.NostrCrypto
+import fr.galaxie.quarrel.crypto.NostrSignedEvent
 import fr.galaxie.quarrel.data.local.GroupAutoAddPolicy
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.data.local.ServerStatus
 import fr.galaxie.quarrel.data.local.ServerType
 import fr.galaxie.quarrel.data.repository.NexoRepository
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,8 +45,23 @@ class FederationManager(
     private val nostrClient: NostrRelayClient = NostrRelayClient(),
     private val mastodonClient: MastodonClient = MastodonClient()
 ) {
+    companion object {
+        // Safe NIP-44 limit: inner rumor <= 39,500B pads to <= 40,960B -> seal b64 <= ~54.7KB + JSON wrapper < 65,535B
+        internal const val MAX_GIFT_WRAP_RUMOR_BYTES = 39_500
+        private const val MAX_DEDUP_ENTRIES = 4_000
+    }
+
     private val _syncState = MutableStateFlow(FederationSyncState())
     val syncState: StateFlow<FederationSyncState> = _syncState.asStateFlow()
+
+    private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ingestMutex = Mutex()
+    private val dedupLock = Any()
+    private val seenOuterEventIds = LinkedHashMap<String, Boolean>(512, 0.75f, true)
+    private val seenInnerActionKeys = LinkedHashMap<String, Boolean>(512, 0.75f, true)
+
+    @Volatile
+    var onCallPacketReceived: ((senderPubHex: String, json: JSONObject) -> Unit)? = null
 
     @Volatile
     private var pendingOAuthServerId: String? = null
@@ -255,6 +276,210 @@ class FederationManager(
         repository.applyEncryptedVaultPayloadJson(jsonStr, best.first)
     }
 
+    private data class DecryptedIncoming(
+        val eventId: String,
+        val senderPubHex: String,
+        val recipientPubHex: String,
+        val plaintext: String,
+        val createdAtMillis: Long,
+        val serverUrl: String
+    )
+
+    private fun isOuterSeen(key: String): Boolean = synchronized(dedupLock) {
+        seenOuterEventIds.containsKey(key)
+    }
+
+    private fun markOuterSeen(key: String) = synchronized(dedupLock) {
+        seenOuterEventIds[key] = true
+        while (seenOuterEventIds.size > MAX_DEDUP_ENTRIES) {
+            val oldest = seenOuterEventIds.entries.firstOrNull()?.key ?: break
+            seenOuterEventIds.remove(oldest)
+        }
+    }
+
+    private fun tryClaimInnerAction(key: String): Boolean = synchronized(dedupLock) {
+        if (seenInnerActionKeys.containsKey(key)) return@synchronized false
+        seenInnerActionKeys[key] = true
+        while (seenInnerActionKeys.size > MAX_DEDUP_ENTRIES) {
+            val oldest = seenInnerActionKeys.entries.firstOrNull()?.key ?: break
+            seenInnerActionKeys.remove(oldest)
+        }
+        true
+    }
+
+    suspend fun startLiveListening() = withContext(Dispatchers.IO) {
+        repository.ensureDefaultFreeEncryptedServersSeeded()
+        val me = repository.getOrCreateIdentity()
+        if (!me.isOnboarded || me.nostrPrivateKeyHex.isBlank() || me.nostrPublicKeyHex.isBlank()) {
+            nostrClient.stopLiveSubscriptions()
+            return@withContext
+        }
+        val relays = repository.getEnabledServersOnce()
+            .filter { it.type == ServerType.NOSTR }
+            .map { it.url }
+        if (relays.isEmpty()) {
+            nostrClient.stopLiveSubscriptions()
+            return@withContext
+        }
+        nostrClient.startLiveSubscriptions(
+            relayUrls = relays,
+            myPubHex = me.nostrPublicKeyHex,
+            onEnvelope = { relayUrl, env ->
+                liveScope.launch {
+                    val currentMe = repository.getOrCreateIdentity()
+                    if (currentMe.nostrPrivateKeyHex.isBlank()) return@launch
+                    val decrypted = decryptSingleEnvelope(currentMe.nostrPrivateKeyHex, currentMe.nostrPublicKeyHex, relayUrl, env)
+                        ?: return@launch
+                    val outerKey = "${currentMe.nostrPublicKeyHex.lowercase()}:${env.eventId}"
+                    val processedCleanly = ingestMutex.withLock {
+                        if (isOuterSeen(outerKey)) return@withLock true
+                        processDecryptedIncoming(currentMe, decrypted).also { cached ->
+                            if (cached) markOuterSeen(outerKey)
+                        }
+                    }
+                    if (!processedCleanly) {
+                        // Pending peer skipped: do not permanently mark seen so approving immediately picks it up
+                    }
+                }
+            },
+            onEphemeral = { _, eph ->
+                liveScope.launch {
+                    val currentMe = repository.getOrCreateIdentity()
+                    if (currentMe.nostrPrivateKeyHex.isBlank()) return@launch
+                    val plain = NostrCrypto.nip44Decrypt(
+                        currentMe.nostrPrivateKeyHex,
+                        eph.senderPubHex,
+                        eph.encryptedContent
+                    ) ?: return@launch
+                    val json = runCatching { JSONObject(plain) }.getOrNull() ?: return@launch
+                    val nxType = json.optString("nx")
+                    if (nxType.startsWith("call_")) {
+                        onCallPacketReceived?.invoke(eph.senderPubHex.lowercase(), json)
+                    }
+                }
+            }
+        )
+    }
+
+    fun stopLiveListening() {
+        nostrClient.stopLiveSubscriptions()
+    }
+
+    private fun decryptSingleEnvelope(
+        myPrivHex: String,
+        myPubHex: String,
+        serverUrl: String,
+        env: NostrEncryptedEnvelope
+    ): DecryptedIncoming? {
+        return if (env.isGiftWrapped && env.rawEventJson != null) {
+            val unwrapped = NostrCrypto.unwrapGiftWrap(myPrivHex, env.rawEventJson) ?: return null
+            DecryptedIncoming(
+                eventId = unwrapped.eventId,
+                senderPubHex = unwrapped.senderPubHex,
+                recipientPubHex = unwrapped.recipientPubHex.ifBlank { myPubHex.lowercase() },
+                plaintext = unwrapped.content,
+                createdAtMillis = unwrapped.createdAtMillis,
+                serverUrl = serverUrl
+            )
+        } else {
+            val isMine = env.senderPubHex.equals(myPubHex, ignoreCase = true)
+            val otherHex = if (isMine) env.recipientPubHex else env.senderPubHex
+            val plain = NostrCrypto.nip04Decrypt(myPrivHex, otherHex, env.encryptedContent) ?: return null
+            DecryptedIncoming(
+                eventId = env.eventId,
+                senderPubHex = env.senderPubHex.lowercase(),
+                recipientPubHex = env.recipientPubHex.lowercase(),
+                plaintext = plain,
+                createdAtMillis = env.createdAtMillis,
+                serverUrl = serverUrl
+            )
+        }
+    }
+
+    private suspend fun publishEventToRelaysInParallel(
+        relays: List<ServerEntity>,
+        signedEvent: NostrSignedEvent
+    ): Int {
+        if (relays.isEmpty()) return 0
+        return coroutineScope {
+            relays.map { relay ->
+                async {
+                    if (nostrClient.publishEvent(relay.url, signedEvent).isSuccess) 1 else 0
+                }
+            }.awaitAll().sum()
+        }
+    }
+
+    private suspend fun publishPerRecipientInParallel(
+        relays: List<ServerEntity>,
+        recipientKeys: List<String>,
+        buildEvent: (String) -> NostrSignedEvent?
+    ): Int {
+        if (relays.isEmpty() || recipientKeys.isEmpty()) return 0
+        val events = recipientKeys
+            .map { it.trim().lowercase() }
+            .filter { hex -> hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' } }
+            .distinct()
+            .mapNotNull { hex -> runCatching { buildEvent(hex) }.getOrNull() }
+        if (events.isEmpty()) return 0
+
+        val relaySuccessCounts = coroutineScope {
+            relays.map { relay ->
+                async {
+                    val perEvent = coroutineScope {
+                        events.map { ev ->
+                            async { nostrClient.publishEvent(relay.url, ev).isSuccess }
+                        }.awaitAll()
+                    }
+                    perEvent.count { it }
+                }
+            }.awaitAll()
+        }
+        return relaySuccessCounts.count { it > 0 }
+    }
+
+    suspend fun sendFastCallPayload(
+        recipientHex: String,
+        payload: JSONObject,
+        alsoPersistGiftWrap: Boolean
+    ) = withContext(Dispatchers.IO) {
+        val cleanRecipient = recipientHex.trim().lowercase()
+        if (cleanRecipient.length != 64) return@withContext
+        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        if (relays.isEmpty()) return@withContext
+        val me = repository.getOrCreateIdentity()
+        if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+
+        val payloadStr = payload.toString()
+        val ephCipher = runCatching {
+            NostrCrypto.nip44Encrypt(me.nostrPrivateKeyHex, cleanRecipient, payloadStr)
+        }.getOrNull()
+        if (ephCipher != null) {
+            val ephEv = NostrCrypto.createSignedEvent(
+                privateKeyHex = me.nostrPrivateKeyHex,
+                kind = 24242,
+                content = ephCipher,
+                tags = listOf(listOf("p", cleanRecipient))
+            )
+            relays.forEach { relay ->
+                nostrClient.publishEphemeralFast(relay.url, ephEv)
+            }
+        }
+        if (alsoPersistGiftWrap) {
+            val gw = runCatching {
+                NostrCrypto.createGiftWrappedEvent(
+                    senderPrivHex = me.nostrPrivateKeyHex,
+                    recipientPubHex = cleanRecipient,
+                    content = payloadStr,
+                    rumorTags = listOf(listOf("p", cleanRecipient))
+                )
+            }.getOrNull()
+            if (gw != null) {
+                publishEventToRelaysInParallel(relays, gw)
+            }
+        }
+    }
+
     /**
      * Syncs ONLY encrypted friend-only items from configured private servers.
      */
@@ -282,17 +507,10 @@ class FederationManager(
         if (me.isOnboarded && me.useHandle && me.publicDirectoryEnabled) {
             publishMyHandleToServers(force = false)
         }
+        startLiveListening()
+
         var importedCount = 0
         var connectedCount = 0
-
-        data class DecryptedIncoming(
-            val eventId: String,
-            val senderPubHex: String,
-            val recipientPubHex: String,
-            val plaintext: String,
-            val createdAtMillis: Long,
-            val serverUrl: String
-        )
 
         coroutineScope {
             servers.map { server ->
@@ -305,471 +523,29 @@ class FederationManager(
                                 connectedCount++
                                 repository.updateServerStatus(server.id, ServerStatus.CONNECTED, null)
 
-                                // Decrypt first (Gift Wrap outer timestamps are randomly jittered for privacy)
+                                val myHexLower = me.nostrPublicKeyHex.lowercase()
                                 val decryptedList = envelopes.mapNotNull { env ->
-                                    if (env.isGiftWrapped && env.rawEventJson != null) {
-                                        val unwrapped = NostrCrypto.unwrapGiftWrap(
-                                            me.nostrPrivateKeyHex,
-                                            env.rawEventJson
-                                        ) ?: return@mapNotNull null
-                                        DecryptedIncoming(
-                                            eventId = unwrapped.eventId,
-                                            senderPubHex = unwrapped.senderPubHex,
-                                            recipientPubHex = unwrapped.recipientPubHex.ifBlank { me.nostrPublicKeyHex.lowercase() },
-                                            plaintext = unwrapped.content,
-                                            createdAtMillis = unwrapped.createdAtMillis,
-                                            serverUrl = server.url
+                                    val outerKey = "$myHexLower:${env.eventId}"
+                                    if (isOuterSeen(outerKey)) return@mapNotNull null
+                                    val dec = decryptSingleEnvelope(
+                                        myPrivHex = me.nostrPrivateKeyHex,
+                                        myPubHex = me.nostrPublicKeyHex,
+                                        serverUrl = server.url,
+                                        env = env
+                                    ) ?: return@mapNotNull null
+                                    outerKey to dec
+                                }.sortedBy { it.second.createdAtMillis }
+
+                                ingestMutex.withLock {
+                                    for ((outerKey, item) in decryptedList) {
+                                        if (isOuterSeen(outerKey)) continue
+                                        val didProcessAndComplete = processDecryptedIncoming(
+                                            me = me,
+                                            item = item,
+                                            onImported = { importedCount++ }
                                         )
-                                    } else {
-                                        val isMine = env.senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
-                                        val otherHex = if (isMine) env.recipientPubHex else env.senderPubHex
-                                        val plain = NostrCrypto.nip04Decrypt(
-                                            me.nostrPrivateKeyHex,
-                                            otherHex,
-                                            env.encryptedContent
-                                        ) ?: return@mapNotNull null
-                                        DecryptedIncoming(
-                                            eventId = env.eventId,
-                                            senderPubHex = env.senderPubHex.lowercase(),
-                                            recipientPubHex = env.recipientPubHex.lowercase(),
-                                            plaintext = plain,
-                                            createdAtMillis = env.createdAtMillis,
-                                            serverUrl = server.url
-                                        )
-                                    }
-                                }.sortedBy { it.createdAtMillis }
-
-                                for (item in decryptedList) {
-                                    val isMine = item.senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
-                                    val decrypted = item.plaintext
-
-                                    val json = runCatching { JSONObject(decrypted) }.getOrNull()
-                                    if (json != null && json.has("nx")) {
-                                        val nxType = json.optString("nx")
-                                        val existingPeer = if (!isMine) {
-                                            repository.getPeerByNostrPubHex(item.senderPubHex)
-                                        } else {
-                                            repository.getPeerByNostrPubHex(item.recipientPubHex)
-                                        }
-
-                                        if (!isMine && existingPeer?.isBlocked == true) {
-                                            continue
-                                        }
-
-                                        if (nxType == "group_chat" || nxType == "group_update") {
-                                            val rawGroupId = json.optString("groupId", "")
-                                            val normGroupId = if (rawGroupId.startsWith("group_")) rawGroupId else "group_$rawGroupId"
-                                            val existingGroup = if (rawGroupId.isNotBlank()) repository.getPeerById(normGroupId) else null
-                                            if (!isMine) {
-                                                if (existingGroup == null) {
-                                                    if (existingPeer?.allowGroupAutoAdd == false) {
-                                                        continue
-                                                    }
-                                                    val allowedByPolicy = when (me.groupAutoAddPolicy) {
-                                                        GroupAutoAddPolicy.NOBODY -> false
-                                                        GroupAutoAddPolicy.EVERYONE -> true
-                                                        else -> existingPeer?.isApproved == true
-                                                    }
-                                                    if (!allowedByPolicy) {
-                                                        continue
-                                                    }
-                                                } else if (existingGroup.isBlocked || !existingGroup.isApproved) {
-                                                    continue
-                                                }
-                                            }
-                                        } else {
-                                            if (nxType == "like_post" && !isMine && existingPeer?.isApproved != true) {
-                                                continue
-                                            }
-                                            if (!isMine && existingPeer == null) {
-                                                val reqName = json.optString("name", "")
-                                                    .ifBlank { json.optString("authorName", "") }
-                                                    .ifBlank { json.optString("senderName", "") }
-                                                    .ifBlank { NostrCrypto.hexToNpub(item.senderPubHex).take(14) + "…" }
-                                                val reqHandle = json.optString("handle", "")
-                                                repository.addOrUpdateNostrContact(
-                                                    pubHex = item.senderPubHex,
-                                                    displayName = reqName,
-                                                    handle = reqHandle,
-                                                    isApproved = false
-                                                )
-                                                continue
-                                            }
-
-                                            if (!isMine && existingPeer?.isApproved != true) {
-                                                continue
-                                            }
-                                        }
-
-                                        when (nxType) {
-                                            "hello" -> {
-                                                val hName = json.optString("name", "")
-                                                val hHandle = json.optString("handle", "")
-                                                val avB64 = json.optString("avatar", "")
-                                                val avBytes = if (avB64.isNotBlank()) runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull() else null
-                                                if (!isMine && existingPeer != null) {
-                                                    repository.addOrUpdateNostrContact(
-                                                        pubHex = item.senderPubHex,
-                                                        displayName = hName.ifBlank { null },
-                                                        handle = hHandle.ifBlank { null },
-                                                        avatarBytes = avBytes,
-                                                        isApproved = existingPeer.isApproved
-                                                    )
-                                                }
-                                            }
-                                            "post" -> {
-                                                val postId = json.optString("id", item.eventId)
-                                                val authorName = json.optString("authorName", existingPeer?.displayName ?: me.displayName)
-                                                val caption = json.optString("caption", "")
-                                                val filterName = json.optString("filter", "").ifBlank { null }
-                                                val ts = json.optLong("ts", item.createdAtMillis)
-                                                val audienceType = json.optString("audienceType", "")
-                                                val audienceId = json.optString("audienceId", "")
-                                                val rawAudienceLabel = json.optString("audienceLabel", "")
-                                                    .removePrefix("Uniquement : groupe ")
-                                                    .removePrefix("Uniquement : ")
-                                                    .trim()
-                                                val resolvedAudiencePeerId = when {
-                                                    audienceType == "group" && audienceId.isNotBlank() -> audienceId
-                                                    !isMine && (audienceType == "peer" || audienceType == "multi") -> existingPeer?.peerId
-                                                    isMine && audienceType == "peer" && audienceId.isNotBlank() ->
-                                                        repository.getPeerByNostrPubHex(audienceId)?.peerId ?: audienceId
-                                                    isMine && audienceType == "multi" && audienceId.isNotBlank() -> audienceId
-                                                    else -> null
-                                                }
-                                                val resolvedGroupPeer = if (audienceType == "group" && audienceId.isNotBlank()) {
-                                                    repository.getPeerById(audienceId)
-                                                } else null
-                                                val resolvedAudienceLabel = when {
-                                                    audienceType == "group" -> resolvedGroupPeer?.displayName
-                                                        ?: rawAudienceLabel.ifBlank { "Groupe" }
-                                                    !isMine && (audienceType == "peer" || audienceType == "multi") ->
-                                                        existingPeer?.displayName ?: authorName
-                                                    isMine && (audienceType == "peer" || audienceType == "multi") ->
-                                                        rawAudienceLabel.ifBlank {
-                                                            repository.getPeerByNostrPubHex(audienceId)?.displayName ?: "Privé"
-                                                        }
-                                                    else -> ""
-                                                }
-                                                val imgB64 = json.optString("img", "")
-                                                val imgBytes = if (imgB64.isNotBlank()) {
-                                                    runCatching { Base64.decode(imgB64, Base64.DEFAULT) }.getOrNull()
-                                                } else null
-
-                                                if (repository.saveIncomingServerPost(
-                                                        postId = postId,
-                                                        senderPubHex = item.senderPubHex,
-                                                        authorName = authorName,
-                                                        caption = caption,
-                                                        filterName = filterName,
-                                                        imageBytes = imgBytes,
-                                                        serverUrl = item.serverUrl,
-                                                        timestampMillis = ts,
-                                                        audiencePeerId = resolvedAudiencePeerId,
-                                                        audienceLabel = resolvedAudienceLabel
-                                                    )
-                                                ) {
-                                                    importedCount++
-                                                }
-                                            }
-                                            "chat" -> {
-                                                val msgId = json.optString("id", item.eventId)
-                                                val text = json.optString("text", "")
-                                                val ts = json.optLong("ts", item.createdAtMillis)
-                                                val imgB64 = json.optString("img", "")
-                                                val replyToId = json.optString("replyToId", "").ifBlank { null }
-                                                val replyPreview = json.optString("replyPreview", "").ifBlank { null }
-                                                val replyImgB64 = json.optString("replyImg", "")
-                                                val imgBytes = if (imgB64.isNotBlank()) {
-                                                    runCatching { Base64.decode(imgB64, Base64.DEFAULT) }.getOrNull()
-                                                } else null
-                                                val replyImgPath = if (replyImgB64.isNotBlank()) {
-                                                    runCatching { Base64.decode(replyImgB64, Base64.DEFAULT) }.getOrNull()
-                                                        ?.let { repository.saveMediaBytes(it, "reply") }
-                                                } else null
-
-                                                if (!isMine) {
-                                                    if (repository.saveIncomingServerChat(
-                                                            eventId = msgId,
-                                                            senderPubHex = item.senderPubHex,
-                                                            text = text,
-                                                            imageBytes = imgBytes,
-                                                            timestampMillis = ts,
-                                                            replyToId = replyToId,
-                                                            replyPreview = replyPreview,
-                                                            replyImagePath = replyImgPath
-                                                        )
-                                                    ) {
-                                                        importedCount++
-                                                    }
-                                                } else {
-                                                    val targetPeer = existingPeer ?: item.recipientPubHex
-                                                        .takeIf { it.length == 64 && !it.equals(me.nostrPublicKeyHex, ignoreCase = true) }
-                                                        ?.let {
-                                                            repository.addOrUpdateNostrContact(
-                                                                pubHex = it,
-                                                                isApproved = true
-                                                            )
-                                                        }
-                                                    if (targetPeer != null && targetPeer.isApproved && !targetPeer.isBlocked) {
-                                                        if (repository.saveSyncedOutgoingServerChat(
-                                                                eventId = msgId,
-                                                                recipientPubHex = item.recipientPubHex,
-                                                                text = text,
-                                                                imageBytes = imgBytes,
-                                                                timestampMillis = ts,
-                                                                targetPeerOverride = targetPeer,
-                                                                replyToId = replyToId,
-                                                                replyPreview = replyPreview,
-                                                                replyImagePath = replyImgPath
-                                                            )
-                                                        ) {
-                                                            importedCount++
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            "group_chat" -> {
-                                                val groupId = json.optString("groupId", "")
-                                                val groupName = json.optString("groupName", "Groupe")
-                                                val membersArr = json.optJSONArray("members") ?: JSONArray()
-                                                val memberHexes = buildList {
-                                                    for (i in 0 until membersArr.length()) {
-                                                        val v = membersArr.optString(i).trim().lowercase()
-                                                        if (v.isNotBlank()) add(v)
-                                                    }
-                                                }
-                                                if (groupId.isNotBlank()) {
-                                                    val groupPeer = repository.ensureIncomingGroupExists(
-                                                        groupId = groupId,
-                                                        groupName = groupName,
-                                                        memberHexes = memberHexes
-                                                    )
-                                                    val msgId = json.optString("id", item.eventId)
-                                                    val text = json.optString("text", "")
-                                                    val senderName = json.optString("senderName", existingPeer?.displayName ?: "")
-                                                    val ts = json.optLong("ts", item.createdAtMillis)
-                                                    val imgB64 = json.optString("img", "")
-                                                    val replyToId = json.optString("replyToId", "").ifBlank { null }
-                                                    val replyPreview = json.optString("replyPreview", "").ifBlank { null }
-                                                    val replyImgB64 = json.optString("replyImg", "")
-                                                    val imgBytes = if (imgB64.isNotBlank()) {
-                                                        runCatching { Base64.decode(imgB64, Base64.DEFAULT) }.getOrNull()
-                                                    } else null
-                                                    val replyImgPath = if (replyImgB64.isNotBlank()) {
-                                                        runCatching { Base64.decode(replyImgB64, Base64.DEFAULT) }.getOrNull()
-                                                            ?.let { repository.saveMediaBytes(it, "reply") }
-                                                    } else null
-
-                                                    if (!isMine) {
-                                                        if (repository.saveIncomingServerChat(
-                                                                eventId = msgId,
-                                                                senderPubHex = item.senderPubHex,
-                                                                text = text,
-                                                                imageBytes = imgBytes,
-                                                                timestampMillis = ts,
-                                                                targetPeerOverride = groupPeer,
-                                                                senderNameOverride = senderName,
-                                                                replyToId = replyToId,
-                                                                replyPreview = replyPreview,
-                                                                replyImagePath = replyImgPath
-                                                            )
-                                                        ) {
-                                                            importedCount++
-                                                        }
-                                                    } else {
-                                                        if (repository.saveSyncedOutgoingServerChat(
-                                                                eventId = msgId,
-                                                                recipientPubHex = item.recipientPubHex,
-                                                                text = text,
-                                                                imageBytes = imgBytes,
-                                                                timestampMillis = ts,
-                                                                targetPeerOverride = groupPeer,
-                                                                replyToId = replyToId,
-                                                                replyPreview = replyPreview,
-                                                                replyImagePath = replyImgPath
-                                                            )
-                                                        ) {
-                                                            importedCount++
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            "group_update" -> {
-                                                val groupId = json.optString("groupId", "")
-                                                val groupName = json.optString("groupName", "Groupe")
-                                                val membersArr = json.optJSONArray("members") ?: JSONArray()
-                                                val memberHexes = buildList {
-                                                    for (i in 0 until membersArr.length()) {
-                                                        val v = membersArr.optString(i).trim().lowercase()
-                                                        if (v.isNotBlank()) add(v)
-                                                    }
-                                                }
-                                                val avB64 = json.optString("avatar", "")
-                                                val avBytes = if (avB64.isNotBlank()) {
-                                                    runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull()
-                                                } else null
-                                                if (groupId.isNotBlank()) {
-                                                    repository.ensureIncomingGroupExists(
-                                                        groupId = groupId,
-                                                        groupName = groupName,
-                                                        memberHexes = memberHexes,
-                                                        avatarBytes = avBytes
-                                                    )
-                                                }
-                                            }
-                                            "edit" -> {
-                                                val targetId = json.optString("targetId", "")
-                                                val newText = json.optString("newText", "")
-                                                if (targetId.isNotBlank() && newText.isNotBlank()) {
-                                                    repository.editChatMessage(targetId, newText)
-                                                }
-                                            }
-                                            "edit_post" -> {
-                                                val targetId = json.optString("targetId", "")
-                                                val newCaption = json.optString("newCaption", "")
-                                                if (targetId.isNotBlank()) {
-                                                    val existing = repository.getPostById(targetId)
-                                                    val canEdit = existing != null && (
-                                                        if (isMine) {
-                                                            existing.authorId == me.peerId ||
-                                                                existing.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
-                                                        } else {
-                                                            existing.authorNostrPubHex.equals(item.senderPubHex, ignoreCase = true) ||
-                                                                (existingPeer != null && existing.authorId == existingPeer.peerId)
-                                                        }
-                                                    )
-                                                    if (canEdit) {
-                                                        repository.editFeedPost(targetId, newCaption)
-                                                    }
-                                                }
-                                            }
-                                            "delete_post" -> {
-                                                val targetId = json.optString("targetId", "")
-                                                if (targetId.isNotBlank()) {
-                                                    val existing = repository.getPostById(targetId)
-                                                    val canDelete = existing != null && (
-                                                        if (isMine) {
-                                                            existing.authorId == me.peerId ||
-                                                                existing.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
-                                                        } else {
-                                                            existing.authorNostrPubHex.equals(item.senderPubHex, ignoreCase = true) ||
-                                                                (existingPeer != null && existing.authorId == existingPeer.peerId)
-                                                        }
-                                                    )
-                                                    if (canDelete) {
-                                                        repository.deletePost(targetId)
-                                                    }
-                                                }
-                                            }
-                                            "like_post" -> {
-                                                val targetId = json.optString("targetId", "")
-                                                val liked = json.optBoolean("liked", true)
-                                                val actorKey = if (isMine) {
-                                                    me.nostrPublicKeyHex.ifBlank { me.peerId }.lowercase()
-                                                } else {
-                                                    item.senderPubHex.lowercase()
-                                                }
-                                                if (targetId.isNotBlank()) {
-                                                    repository.applyRemotePostLike(targetId, actorKey, liked)
-                                                }
-                                            }
-                                            "delete" -> {
-                                                val targetId = json.optString("targetId", "")
-                                                if (targetId.isNotBlank()) {
-                                                    repository.softDeleteChatMessage(targetId)
-                                                }
-                                            }
-                                            "react" -> {
-                                                val targetId = json.optString("targetId", "")
-                                                val emoji = json.optString("emoji", "")
-                                                val add = if (json.has("add")) json.optBoolean("add") else null
-                                                val actor = if (isMine) "me" else (existingPeer?.peerId ?: item.senderPubHex)
-                                                if (targetId.isNotBlank() && emoji.isNotBlank()) {
-                                                    repository.applyRemoteReaction(targetId, emoji, actor, add)
-                                                }
-                                            }
-                                            "presence" -> {
-                                                if (!isMine && existingPeer != null) {
-                                                    val ts = json.optLong("ts", item.createdAtMillis)
-                                                    if (ts > existingPeer.activityUpdatedAt) {
-                                                        val actType = json.optString("activityType", "")
-                                                        val actDetail = json.optString("activityDetail", "")
-                                                        val isPlayingMedia = fr.galaxie.quarrel.data.local.ActivityType.isMediaActivity(actType)
-                                                        val reportedOnline = json.optBoolean("online", actType.isNotBlank())
-                                                        val reportedStatus = json.optString("status", "")
-                                                        val fresh = (System.currentTimeMillis() - ts) < 180_000L
-                                                        val effectiveOnline = (reportedOnline || isPlayingMedia) && fresh
-                                                        val effectiveStatus = if (!effectiveOnline) {
-                                                            "offline"
-                                                        } else {
-                                                            reportedStatus.takeIf { it in setOf("online", "idle", "dnd", "offline") } ?: "online"
-                                                        }
-                                                        repository.updatePeerPresence(
-                                                            peerId = existingPeer.peerId,
-                                                            isOnline = effectiveOnline,
-                                                            type = actType,
-                                                            detail = actDetail,
-                                                            updatedAt = ts,
-                                                            seenAt = ts,
-                                                            presenceStatus = effectiveStatus
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            "location" -> {
-                                                if (!isMine && existingPeer != null) {
-                                                    val ts = json.optLong("ts", item.createdAtMillis)
-                                                    if (ts >= existingPeer.locationUpdatedAt) {
-                                                        val hasCoords = json.has("lat") && json.has("lon") && !json.isNull("lat")
-                                                        repository.updatePeerLocation(
-                                                            peerId = existingPeer.peerId,
-                                                            lat = if (hasCoords) json.optDouble("lat") else null,
-                                                            lon = if (hasCoords) json.optDouble("lon") else null,
-                                                            label = json.optString("label", ""),
-                                                            updatedAt = ts
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            "avatar" -> {
-                                                if (!isMine && existingPeer != null) {
-                                                    val avB64 = json.optString("img", "")
-                                                    val avBytes = if (avB64.isNotBlank()) runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull() else null
-                                                    if (avBytes != null) {
-                                                        repository.updatePeerAvatarFromBytes(existingPeer.peerId, avBytes)
-                                                    }
-                                                }
-                                            }
-                                            "read" -> {
-                                                if (!isMine && existingPeer != null) {
-                                                    val upToTs = json.optLong("upToTs", 0L)
-                                                    repository.markOutgoingMessagesRead(existingPeer.peerId, upToTs)
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        val friendHex = if (isMine) item.recipientPubHex else item.senderPubHex
-                                        val existingPeer = repository.getPeerByNostrPubHex(friendHex)
-                                        if (existingPeer != null && existingPeer.isApproved && !existingPeer.isBlocked) {
-                                            val saved = if (isMine) {
-                                                repository.saveSyncedOutgoingServerChat(
-                                                    eventId = item.eventId,
-                                                    recipientPubHex = item.recipientPubHex,
-                                                    text = decrypted,
-                                                    imageBytes = null,
-                                                    timestampMillis = item.createdAtMillis
-                                                )
-                                            } else {
-                                                repository.saveIncomingServerChat(
-                                                    eventId = item.eventId,
-                                                    senderPubHex = item.senderPubHex,
-                                                    text = decrypted,
-                                                    imageBytes = null,
-                                                    timestampMillis = item.createdAtMillis
-                                                )
-                                            }
-                                            if (saved) importedCount++
+                                        if (didProcessAndComplete) {
+                                            markOuterSeen(outerKey)
                                         }
                                     }
                                 }
@@ -813,6 +589,582 @@ class FederationManager(
     }
 
     /**
+     * Returns true if the item is finalized (processed or permanently rejected, e.g. blocked),
+     * or false if deferred waiting for the user to approve a pending friend request.
+     */
+    private suspend fun processDecryptedIncoming(
+        me: fr.galaxie.quarrel.data.identity.LocalIdentity,
+        item: DecryptedIncoming,
+        onImported: () -> Unit = {}
+    ): Boolean {
+        val isMine = item.senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+        val decrypted = item.plaintext
+        val myHexLower = me.nostrPublicKeyHex.lowercase()
+
+        val json = runCatching { JSONObject(decrypted) }.getOrNull()
+        if (json != null && json.has("nx")) {
+            val nxType = json.optString("nx")
+            val existingPeer = if (!isMine) {
+                repository.getPeerByNostrPubHex(item.senderPubHex)
+            } else {
+                repository.getPeerByNostrPubHex(item.recipientPubHex)
+            }
+
+            if (!isMine && existingPeer?.isBlocked == true) {
+                return true
+            }
+
+            val postAudienceType = if (nxType == "post") json.optString("audienceType", "") else ""
+            if (nxType == "group_chat" || nxType == "group_update") {
+                val rawGroupId = json.optString("groupId", "")
+                val normGroupId = if (rawGroupId.startsWith("group_")) rawGroupId else "group_$rawGroupId"
+                val existingGroup = if (rawGroupId.isNotBlank()) repository.getPeerById(normGroupId) else null
+                if (!isMine) {
+                    if (existingGroup == null) {
+                        if (existingPeer?.allowGroupAutoAdd == false) {
+                            return true
+                        }
+                        val allowedByPolicy = when (me.groupAutoAddPolicy) {
+                            GroupAutoAddPolicy.NOBODY -> false
+                            GroupAutoAddPolicy.EVERYONE -> true
+                            else -> existingPeer?.isApproved == true
+                        }
+                        if (!allowedByPolicy) {
+                            return false
+                        }
+                    } else if (existingGroup.isBlocked || !existingGroup.isApproved) {
+                        return true
+                    }
+                }
+            } else if (nxType == "post" && postAudienceType == "group") {
+                val rawGroupId = json.optString("audienceId", "")
+                val normGroupId = if (rawGroupId.startsWith("group_")) rawGroupId else "group_$rawGroupId"
+                val existingGroup = if (rawGroupId.isNotBlank()) repository.getPeerById(normGroupId) else null
+                if (!isMine) {
+                    val membersArr = json.optJSONArray("groupMembers") ?: JSONArray()
+                    val payloadMemberHexes = buildList {
+                        for (i in 0 until membersArr.length()) {
+                            val v = membersArr.optString(i).trim().lowercase()
+                            if (v.isNotBlank()) add(v)
+                        }
+                    }
+                    if (existingGroup == null) {
+                        if (rawGroupId.isBlank() || existingPeer?.allowGroupAutoAdd == false) {
+                            return true
+                        }
+                        val allowedByPolicy = when (me.groupAutoAddPolicy) {
+                            GroupAutoAddPolicy.NOBODY -> false
+                            GroupAutoAddPolicy.EVERYONE -> true
+                            else -> existingPeer?.isApproved == true
+                        }
+                        if (!allowedByPolicy || item.senderPubHex.lowercase() !in payloadMemberHexes) {
+                            return false
+                        }
+                        val gName = json.optString("groupName", "")
+                            .ifBlank { json.optString("audienceLabel", "") }
+                            .ifBlank { "Groupe" }
+                        repository.ensureIncomingGroupExists(
+                            groupId = normGroupId,
+                            groupName = gName,
+                            memberHexes = payloadMemberHexes
+                        )
+                    } else {
+                        if (existingGroup.isBlocked || !existingGroup.isApproved) {
+                            return true
+                        }
+                        val memberHexes = repository.resolveGroupMemberHexes(existingGroup)
+                        val memberPeerIds = repository.extractGroupMemberPeerIds(existingGroup)
+                        val isSenderMember = item.senderPubHex.lowercase() in memberHexes ||
+                            (existingPeer != null && existingPeer.peerId in memberPeerIds)
+                        if (!isSenderMember && existingPeer?.isApproved != true) {
+                            return false
+                        }
+                    }
+                }
+            } else {
+                if ((nxType == "like_post" || nxType == "comment_post" || nxType == "delete_comment_post") && !isMine && existingPeer?.isApproved != true) {
+                    return false
+                }
+                if (!isMine && existingPeer == null) {
+                    val reqName = json.optString("name", "")
+                        .ifBlank { json.optString("authorName", "") }
+                        .ifBlank { json.optString("senderName", "") }
+                        .ifBlank { NostrCrypto.hexToNpub(item.senderPubHex).take(14) + "…" }
+                    val reqHandle = json.optString("handle", "")
+                    repository.addOrUpdateNostrContact(
+                        pubHex = item.senderPubHex,
+                        displayName = reqName,
+                        handle = reqHandle,
+                        isApproved = false
+                    )
+                    // Keep event uncached so once user approves peer, buffered posts/messages sync immediately
+                    return false
+                }
+
+                if (!isMine && existingPeer?.isApproved != true) {
+                    return false
+                }
+            }
+
+            // Inner logical deduplication across multiple relays + live stream + periodic poll
+            val logicalId = when (nxType) {
+                "post", "chat", "group_chat", "comment_post" -> json.optString("id", item.eventId)
+                "edit", "edit_post", "delete", "delete_post" ->
+                    "${json.optString("targetId")}:${json.optLong("ts", item.createdAtMillis)}"
+                "delete_comment_post" -> json.optString("commentId", item.eventId)
+                "like_post" ->
+                    "${json.optString("targetId")}:${json.optBoolean("liked", true)}:${json.optLong("ts", item.createdAtMillis)}"
+                "react" ->
+                    "${json.optString("targetId")}:${json.optString("emoji")}:${json.optLong("ts", item.createdAtMillis)}"
+                "presence", "location", "profile", "avatar" ->
+                    json.optLong("ts", item.createdAtMillis).toString()
+                "call_invite", "call_accept", "call_reject", "call_hangup" ->
+                    json.optString("callId", item.eventId)
+                else -> item.eventId
+            }
+            val innerDedupKey = "$myHexLower:${item.senderPubHex.lowercase()}:$nxType:$logicalId"
+            if (!tryClaimInnerAction(innerDedupKey)) {
+                return true
+            }
+
+            when (nxType) {
+                "hello" -> {
+                    val hName = json.optString("name", "")
+                    val hHandle = json.optString("handle", "")
+                    val avB64 = json.optString("avatar", "")
+                    val avBytes = if (avB64.isNotBlank()) runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull() else null
+                    if (!isMine && existingPeer != null) {
+                        repository.addOrUpdateNostrContact(
+                            pubHex = item.senderPubHex,
+                            displayName = hName.ifBlank { null },
+                            handle = hHandle.ifBlank { null },
+                            avatarBytes = avBytes,
+                            isApproved = existingPeer.isApproved
+                        )
+                    }
+                }
+                "profile" -> {
+                    if (!isMine && existingPeer != null) {
+                        val pName = json.optString("name", "")
+                        val hasHandle = json.has("handle")
+                        val pHandle = json.optString("handle", "")
+                        val avB64 = json.optString("avatar", "")
+                        val avBytes = if (avB64.isNotBlank()) runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull() else null
+                        repository.addOrUpdateNostrContact(
+                            pubHex = item.senderPubHex,
+                            displayName = pName.ifBlank { null },
+                            handle = if (hasHandle) pHandle else null,
+                            avatarBytes = avBytes,
+                            isApproved = existingPeer.isApproved,
+                            allowClearHandle = hasHandle
+                        )
+                    }
+                }
+                "post" -> {
+                    val postId = json.optString("id", item.eventId)
+                    val authorName = json.optString("authorName", existingPeer?.displayName ?: me.displayName)
+                    val caption = json.optString("caption", "")
+                    val filterName = json.optString("filter", "").ifBlank { null }
+                    val ts = json.optLong("ts", item.createdAtMillis)
+                    val audienceType = json.optString("audienceType", "")
+                    val rawAudienceId = json.optString("audienceId", "")
+                    val normGroupAudienceId = if (audienceType == "group" && rawAudienceId.isNotBlank()) {
+                        if (rawAudienceId.startsWith("group_")) rawAudienceId else "group_$rawAudienceId"
+                    } else rawAudienceId
+                    val rawAudienceLabel = json.optString("audienceLabel", "")
+                        .removePrefix("Uniquement : groupe ")
+                        .removePrefix("Uniquement : ")
+                        .trim()
+                    val resolvedAudiencePeerId = when {
+                        audienceType == "group" && normGroupAudienceId.isNotBlank() -> normGroupAudienceId
+                        !isMine && (audienceType == "peer" || audienceType == "multi") ->
+                            existingPeer?.peerId ?: "nostr_${item.senderPubHex.lowercase().take(16)}"
+                        isMine && audienceType == "peer" && rawAudienceId.isNotBlank() ->
+                            repository.getPeerByNostrPubHex(rawAudienceId)?.peerId ?: rawAudienceId
+                        isMine && audienceType == "multi" && rawAudienceId.isNotBlank() -> rawAudienceId
+                        else -> null
+                    }
+                    val resolvedGroupPeer = if (audienceType == "group" && normGroupAudienceId.isNotBlank()) {
+                        repository.getPeerById(normGroupAudienceId)
+                    } else null
+                    val resolvedAudienceLabel = when {
+                        audienceType == "group" -> resolvedGroupPeer?.displayName
+                            ?: rawAudienceLabel.ifBlank { "Groupe" }
+                        !isMine && (audienceType == "peer" || audienceType == "multi") ->
+                            "Privé"
+                        isMine && (audienceType == "peer" || audienceType == "multi") ->
+                            rawAudienceLabel.ifBlank {
+                                repository.getPeerByNostrPubHex(rawAudienceId)?.displayName ?: "Privé"
+                            }
+                        else -> ""
+                    }
+                    val imgB64 = json.optString("img", "")
+                    val imgBytes = if (imgB64.isNotBlank()) {
+                        runCatching { Base64.decode(imgB64, Base64.DEFAULT) }.getOrNull()
+                    } else null
+
+                    if (repository.saveIncomingServerPost(
+                            postId = postId,
+                            senderPubHex = item.senderPubHex,
+                            authorName = authorName,
+                            caption = caption,
+                            filterName = filterName,
+                            imageBytes = imgBytes,
+                            serverUrl = item.serverUrl,
+                            timestampMillis = ts,
+                            audiencePeerId = resolvedAudiencePeerId,
+                            audienceLabel = resolvedAudienceLabel
+                        )
+                    ) {
+                        onImported()
+                    }
+                }
+                "chat" -> {
+                    val msgId = json.optString("id", item.eventId)
+                    val text = json.optString("text", "")
+                    val ts = json.optLong("ts", item.createdAtMillis)
+                    val imgB64 = json.optString("img", "")
+                    val replyToId = json.optString("replyToId", "").ifBlank { null }
+                    val replyPreview = json.optString("replyPreview", "").ifBlank { null }
+                    val replyImgB64 = json.optString("replyImg", "")
+                    val imgBytes = if (imgB64.isNotBlank()) {
+                        runCatching { Base64.decode(imgB64, Base64.DEFAULT) }.getOrNull()
+                    } else null
+                    val replyImgPath = if (replyImgB64.isNotBlank()) {
+                        runCatching { Base64.decode(replyImgB64, Base64.DEFAULT) }.getOrNull()
+                            ?.let { repository.saveMediaBytes(it, "reply") }
+                    } else null
+
+                    if (!isMine) {
+                        if (repository.saveIncomingServerChat(
+                                eventId = msgId,
+                                senderPubHex = item.senderPubHex,
+                                text = text,
+                                imageBytes = imgBytes,
+                                timestampMillis = ts,
+                                replyToId = replyToId,
+                                replyPreview = replyPreview,
+                                replyImagePath = replyImgPath
+                            )
+                        ) {
+                            onImported()
+                        }
+                    } else {
+                        val targetPeer = existingPeer ?: item.recipientPubHex
+                            .takeIf { it.length == 64 && !it.equals(me.nostrPublicKeyHex, ignoreCase = true) }
+                            ?.let {
+                                repository.addOrUpdateNostrContact(
+                                    pubHex = it,
+                                    isApproved = true
+                                )
+                            }
+                        if (targetPeer != null && targetPeer.isApproved && !targetPeer.isBlocked) {
+                            if (repository.saveSyncedOutgoingServerChat(
+                                    eventId = msgId,
+                                    recipientPubHex = item.recipientPubHex,
+                                    text = text,
+                                    imageBytes = imgBytes,
+                                    timestampMillis = ts,
+                                    targetPeerOverride = targetPeer,
+                                    replyToId = replyToId,
+                                    replyPreview = replyPreview,
+                                    replyImagePath = replyImgPath
+                                )
+                            ) {
+                                onImported()
+                            }
+                        }
+                    }
+                }
+                "group_chat" -> {
+                    val groupId = json.optString("groupId", "")
+                    val groupName = json.optString("groupName", "Groupe")
+                    val membersArr = json.optJSONArray("members") ?: JSONArray()
+                    val memberHexes = buildList {
+                        for (i in 0 until membersArr.length()) {
+                            val v = membersArr.optString(i).trim().lowercase()
+                            if (v.isNotBlank()) add(v)
+                        }
+                    }
+                    if (groupId.isNotBlank()) {
+                        val groupPeer = repository.ensureIncomingGroupExists(
+                            groupId = groupId,
+                            groupName = groupName,
+                            memberHexes = memberHexes
+                        )
+                        val msgId = json.optString("id", item.eventId)
+                        val text = json.optString("text", "")
+                        val senderName = json.optString("senderName", existingPeer?.displayName ?: "")
+                        val ts = json.optLong("ts", item.createdAtMillis)
+                        val imgB64 = json.optString("img", "")
+                        val replyToId = json.optString("replyToId", "").ifBlank { null }
+                        val replyPreview = json.optString("replyPreview", "").ifBlank { null }
+                        val replyImgB64 = json.optString("replyImg", "")
+                        val imgBytes = if (imgB64.isNotBlank()) {
+                            runCatching { Base64.decode(imgB64, Base64.DEFAULT) }.getOrNull()
+                        } else null
+                        val replyImgPath = if (replyImgB64.isNotBlank()) {
+                            runCatching { Base64.decode(replyImgB64, Base64.DEFAULT) }.getOrNull()
+                                ?.let { repository.saveMediaBytes(it, "reply") }
+                        } else null
+
+                        if (!isMine) {
+                            if (repository.saveIncomingServerChat(
+                                    eventId = msgId,
+                                    senderPubHex = item.senderPubHex,
+                                    text = text,
+                                    imageBytes = imgBytes,
+                                    timestampMillis = ts,
+                                    targetPeerOverride = groupPeer,
+                                    senderNameOverride = senderName,
+                                    replyToId = replyToId,
+                                    replyPreview = replyPreview,
+                                    replyImagePath = replyImgPath
+                                )
+                            ) {
+                                onImported()
+                            }
+                        } else {
+                            if (repository.saveSyncedOutgoingServerChat(
+                                    eventId = msgId,
+                                    recipientPubHex = item.recipientPubHex,
+                                    text = text,
+                                    imageBytes = imgBytes,
+                                    timestampMillis = ts,
+                                    targetPeerOverride = groupPeer,
+                                    replyToId = replyToId,
+                                    replyPreview = replyPreview,
+                                    replyImagePath = replyImgPath
+                                )
+                            ) {
+                                onImported()
+                            }
+                        }
+                    }
+                }
+                "group_update" -> {
+                    val groupId = json.optString("groupId", "")
+                    val groupName = json.optString("groupName", "Groupe")
+                    val membersArr = json.optJSONArray("members") ?: JSONArray()
+                    val memberHexes = buildList {
+                        for (i in 0 until membersArr.length()) {
+                            val v = membersArr.optString(i).trim().lowercase()
+                            if (v.isNotBlank()) add(v)
+                        }
+                    }
+                    val avB64 = json.optString("avatar", "")
+                    val avBytes = if (avB64.isNotBlank()) {
+                        runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull()
+                    } else null
+                    if (groupId.isNotBlank()) {
+                        repository.ensureIncomingGroupExists(
+                            groupId = groupId,
+                            groupName = groupName,
+                            memberHexes = memberHexes,
+                            avatarBytes = avBytes
+                        )
+                    }
+                }
+                "edit" -> {
+                    val targetId = json.optString("targetId", "")
+                    val newText = json.optString("newText", "")
+                    if (targetId.isNotBlank() && newText.isNotBlank()) {
+                        repository.editChatMessage(targetId, newText)
+                    }
+                }
+                "edit_post" -> {
+                    val targetId = json.optString("targetId", "")
+                    val newCaption = json.optString("newCaption", "")
+                    val editTs = json.optLong("ts", item.createdAtMillis)
+                    if (targetId.isNotBlank()) {
+                        val senderKeys = buildSet {
+                            add(item.senderPubHex.trim().lowercase())
+                            existingPeer?.peerId?.trim()?.lowercase()?.let { add(it) }
+                            if (isMine) {
+                                add(me.peerId.trim().lowercase())
+                                me.nostrPublicKeyHex.trim().lowercase().takeIf { it.isNotBlank() }?.let { add(it) }
+                            }
+                        }
+                        repository.applyOrQueueRemotePostEdit(
+                            postId = targetId,
+                            senderKeys = senderKeys,
+                            newCaption = newCaption,
+                            editTsMillis = editTs
+                        )
+                    }
+                }
+                "delete_post" -> {
+                    val targetId = json.optString("targetId", "")
+                    if (targetId.isNotBlank()) {
+                        val existing = repository.getPostById(targetId)
+                        val canDelete = existing != null && (
+                            if (isMine) {
+                                existing.authorId == me.peerId ||
+                                    existing.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+                            } else {
+                                existing.authorNostrPubHex.equals(item.senderPubHex, ignoreCase = true) ||
+                                    (existingPeer != null && existing.authorId == existingPeer.peerId)
+                            }
+                        )
+                        if (canDelete) {
+                            repository.deletePost(targetId)
+                        }
+                    }
+                }
+                "like_post" -> {
+                    val targetId = json.optString("targetId", "")
+                    val liked = json.optBoolean("liked", true)
+                    val actorKey = if (isMine) {
+                        me.nostrPublicKeyHex.ifBlank { me.peerId }.lowercase()
+                    } else {
+                        item.senderPubHex.lowercase()
+                    }
+                    if (targetId.isNotBlank()) {
+                        repository.applyRemotePostLike(targetId, actorKey, liked)
+                    }
+                }
+                "comment_post" -> {
+                    val commentId = json.optString("id", item.eventId)
+                    val postId = json.optString("postId", "")
+                    val text = json.optString("text", "")
+                    val ts = json.optLong("ts", item.createdAtMillis)
+                    val senderId = if (isMine) me.peerId else (existingPeer?.peerId ?: "nostr_${item.senderPubHex.lowercase().take(16)}")
+                    val senderName = if (isMine) me.displayName else (existingPeer?.displayName ?: json.optString("authorName", "Ami"))
+                    if (commentId.isNotBlank() && postId.isNotBlank() && text.isNotBlank()) {
+                        if (repository.saveIncomingFeedComment(
+                                commentId = commentId,
+                                postId = postId,
+                                senderId = senderId,
+                                senderName = senderName,
+                                senderPubHex = item.senderPubHex,
+                                text = text,
+                                timestamp = ts
+                            )
+                        ) {
+                            onImported()
+                        }
+                    }
+                }
+                "delete_comment_post" -> {
+                    val commentId = json.optString("commentId", "")
+                    if (commentId.isNotBlank()) {
+                        val actorKeys = buildSet {
+                            add(item.senderPubHex.trim().lowercase())
+                            existingPeer?.peerId?.trim()?.lowercase()?.let { add(it) }
+                            if (isMine) {
+                                add(me.peerId.trim().lowercase())
+                                me.nostrPublicKeyHex.trim().lowercase().takeIf { it.isNotBlank() }?.let { add(it) }
+                            }
+                        }
+                        repository.deleteFeedCommentIfAuthorized(commentId, actorKeys)
+                    }
+                }
+                "delete" -> {
+                    val targetId = json.optString("targetId", "")
+                    if (targetId.isNotBlank()) {
+                        repository.softDeleteChatMessage(targetId)
+                    }
+                }
+                "react" -> {
+                    val targetId = json.optString("targetId", "")
+                    val emoji = json.optString("emoji", "")
+                    val add = if (json.has("add")) json.optBoolean("add") else null
+                    val actor = if (isMine) "me" else (existingPeer?.peerId ?: item.senderPubHex)
+                    if (targetId.isNotBlank() && emoji.isNotBlank()) {
+                        repository.applyRemoteReaction(targetId, emoji, actor, add)
+                    }
+                }
+                "presence" -> {
+                    if (!isMine && existingPeer != null) {
+                        val ts = json.optLong("ts", item.createdAtMillis)
+                        if (ts > existingPeer.activityUpdatedAt) {
+                            val actType = json.optString("activityType", "")
+                            val actDetail = json.optString("activityDetail", "")
+                            val reportedOnline = json.optBoolean("online", false)
+                            val fresh = (System.currentTimeMillis() - ts) < 180_000L
+                            val effectiveOnline = reportedOnline && fresh
+                            val effectiveStatus = if (effectiveOnline) "online" else "offline"
+                            repository.updatePeerPresence(
+                                peerId = existingPeer.peerId,
+                                isOnline = effectiveOnline,
+                                type = actType,
+                                detail = actDetail,
+                                updatedAt = ts,
+                                seenAt = ts,
+                                presenceStatus = effectiveStatus
+                            )
+                        }
+                    }
+                }
+                "location" -> {
+                    if (!isMine && existingPeer != null) {
+                        val ts = json.optLong("ts", item.createdAtMillis)
+                        if (ts >= existingPeer.locationUpdatedAt) {
+                            val fresh = (System.currentTimeMillis() - ts) < NexoRepository.LOCATION_TTL_MS
+                            val hasCoords = fresh && json.has("lat") && json.has("lon") && !json.isNull("lat")
+                            repository.updatePeerLocation(
+                                peerId = existingPeer.peerId,
+                                lat = if (hasCoords) json.optDouble("lat") else null,
+                                lon = if (hasCoords) json.optDouble("lon") else null,
+                                label = if (hasCoords) json.optString("label", "") else "",
+                                updatedAt = if (hasCoords) ts else 0L
+                            )
+                        }
+                    }
+                }
+                "avatar" -> {
+                    if (!isMine && existingPeer != null) {
+                        val avB64 = json.optString("img", "")
+                        val avBytes = if (avB64.isNotBlank()) runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull() else null
+                        if (avBytes != null) {
+                            repository.updatePeerAvatarFromBytes(existingPeer.peerId, avBytes)
+                        }
+                    }
+                }
+                "read" -> {
+                    if (!isMine && existingPeer != null) {
+                        val upToTs = json.optLong("upToTs", 0L)
+                        repository.markOutgoingMessagesRead(existingPeer.peerId, upToTs)
+                    }
+                }
+                "call_invite", "call_accept", "call_reject", "call_hangup" -> {
+                    if (!isMine && existingPeer != null) {
+                        onCallPacketReceived?.invoke(item.senderPubHex.lowercase(), json)
+                    }
+                }
+            }
+        } else {
+            val friendHex = if (isMine) item.recipientPubHex else item.senderPubHex
+            val existingPeer = repository.getPeerByNostrPubHex(friendHex)
+            if (existingPeer != null && existingPeer.isApproved && !existingPeer.isBlocked) {
+                val innerDedupKey = "$myHexLower:${item.senderPubHex.lowercase()}:raw:${item.eventId}"
+                if (!tryClaimInnerAction(innerDedupKey)) return true
+                val saved = if (isMine) {
+                    repository.saveSyncedOutgoingServerChat(
+                        eventId = item.eventId,
+                        recipientPubHex = item.recipientPubHex,
+                        text = decrypted,
+                        imageBytes = null,
+                        timestampMillis = item.createdAtMillis
+                    )
+                } else {
+                    repository.saveIncomingServerChat(
+                        eventId = item.eventId,
+                        senderPubHex = item.senderPubHex,
+                        text = decrypted,
+                        imageBytes = null,
+                        timestampMillis = item.createdAtMillis
+                    )
+                }
+                if (saved) onImported()
+            } else if (!isMine) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
      * Encrypts and stores a photo/post privately on configured servers ONLY for approved friends
      * who are allowed to view photos (`allowPhotos == true`), or a targeted subset of friends/groups.
      */
@@ -831,9 +1183,6 @@ class FederationManager(
         val blockedHexes = repository.getBlockedPeersOnce().mapNotNull { it.nostrPubHex?.lowercase() }.toSet()
         val nostrRelays = enabled.filter { it.type == ServerType.NOSTR }
         val mastodonServers = enabled.filter { it.type == ServerType.MASTODON && !it.accessToken.isNullOrBlank() }
-
-        val compactImageBytes = imageBytes?.let { compressForEncryptedRelay(it) }
-        val imgB64 = compactImageBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: ""
 
         var serversReached = 0
         val distinctTargets = targetAudiencePeers.distinctBy { it.peerId }
@@ -858,52 +1207,90 @@ class FederationManager(
                 ""
             }
 
-            val innerJson = JSONObject().apply {
-                put("nx", "post")
-                put("id", postId)
-                put("authorName", me.displayName)
-                put("caption", caption)
-                put("filter", filterName ?: "")
-                put("ts", System.currentTimeMillis())
-                if (audienceType.isNotBlank()) {
-                    put("audienceType", audienceType)
-                    put("audienceId", audienceId)
-                    put("audienceLabel", audienceLabel)
-                }
-                if (imgB64.isNotBlank()) {
-                    put("img", imgB64)
-                }
-            }.toString()
+            val singleGroupMembers = if (audienceType == "group" && single != null) {
+                (repository.resolveGroupMemberHexes(single) + me.nostrPublicKeyHex.lowercase())
+                    .filter { it.length == 64 }
+                    .distinct()
+            } else emptyList()
 
+            val now = System.currentTimeMillis()
+            val (ownerInnerJson, boundedBytes) = buildJsonWithBoundedImage(imageBytes) { imgB64 ->
+                JSONObject().apply {
+                    put("nx", "post")
+                    put("id", postId)
+                    put("authorName", me.displayName)
+                    put("caption", caption)
+                    put("filter", filterName ?: "")
+                    put("ts", now)
+                    if (audienceType.isNotBlank()) {
+                        put("audienceType", audienceType)
+                        put("audienceId", audienceId)
+                        put("audienceLabel", audienceLabel)
+                    }
+                    if (audienceType == "group" && single != null) {
+                        put("groupName", single.displayName)
+                        put("groupMembers", JSONArray(singleGroupMembers))
+                    }
+                    if (imgB64.isNotBlank()) {
+                        put("img", imgB64)
+                    }
+                }.toString()
+            }
+
+            // Never leak co-recipient names/IDs when sending to specific non-group friends
+            val peerSanitizedInnerJson = if (audienceType == "peer" || audienceType == "multi") {
+                val imgB64 = boundedBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }.orEmpty()
+                JSONObject().apply {
+                    put("nx", "post")
+                    put("id", postId)
+                    put("authorName", me.displayName)
+                    put("caption", caption)
+                    put("filter", filterName ?: "")
+                    put("ts", now)
+                    put("audienceType", "peer")
+                    put("audienceLabel", "Privé")
+                    if (imgB64.isNotBlank()) {
+                        put("img", imgB64)
+                    }
+                }.toString()
+            } else {
+                ownerInnerJson
+            }
+
+            val allPeers = repository.getApprovedServerPeersOnce()
             val targetFriendHexes = if (distinctTargets.isEmpty()) {
-                photoPeers.mapNotNull { it.nostrPubHex }
+                if (imageBytes != null) {
+                    photoPeers.mapNotNull { it.nostrPubHex }
+                } else {
+                    allPeers.mapNotNull { it.nostrPubHex }
+                }
             } else {
                 distinctTargets.flatMap { target ->
                     when {
                         target.isBlocked -> emptyList()
-                        target.isGroup -> repository.extractGroupMemberHexes(target)
+                        target.isGroup -> repository.resolveGroupMemberHexes(target)
                             .filter { it.lowercase() !in blockedHexes }
                         else -> listOfNotNull(target.nostrPubHex)
                     }
                 }
             }
             val recipientKeys = (targetFriendHexes + me.nostrPublicKeyHex)
-                .filter { it.isNotBlank() }
+                .map { it.trim().lowercase() }
+                .filter { hex -> hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' } }
                 .distinct()
-            for (relay in nostrRelays) {
-                var relayOk = false
-                for (recipientHex in recipientKeys) {
-                    val ev = NostrCrypto.createGiftWrappedEvent(
-                        senderPrivHex = me.nostrPrivateKeyHex,
-                        recipientPubHex = recipientHex,
-                        content = innerJson,
-                        rumorTags = listOf(listOf("p", recipientHex))
-                    )
-                    if (nostrClient.publishEvent(relay.url, ev).isSuccess) {
-                        relayOk = true
-                    }
+            val myHexLower = me.nostrPublicKeyHex.trim().lowercase()
+            serversReached += publishPerRecipientInParallel(nostrRelays, recipientKeys) { recipientHex ->
+                val contentForRecipient = if (recipientHex.equals(myHexLower, ignoreCase = true)) {
+                    ownerInnerJson
+                } else {
+                    peerSanitizedInnerJson
                 }
-                if (relayOk) serversReached++
+                NostrCrypto.createGiftWrappedEvent(
+                    senderPrivHex = me.nostrPrivateKeyHex,
+                    recipientPubHex = recipientHex,
+                    content = contentForRecipient,
+                    rumorTags = listOf(listOf("p", recipientHex))
+                )
             }
         }
 
@@ -980,45 +1367,65 @@ class FederationManager(
                 .filter { it.isNotBlank() }
                 .distinctBy { it.lowercase() }
 
-            for (recipientHex in recipientKeys) {
-                val ev = NostrCrypto.createGiftWrappedEvent(
+            publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
+                NostrCrypto.createGiftWrappedEvent(
                     senderPrivHex = me.nostrPrivateKeyHex,
                     recipientPubHex = recipientHex,
                     content = payload,
                     rumorTags = listOf(listOf("p", recipientHex))
                 )
-                for (relay in relays) {
-                    nostrClient.publishEvent(relay.url, ev)
-                }
             }
         }
 
-    suspend fun broadcastEditPostToServers(postId: String, newCaption: String) =
+    suspend fun broadcastEditPostToServers(post: fr.galaxie.quarrel.data.local.FeedPostEntity) =
         withContext(Dispatchers.IO) {
             val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
             if (relays.isEmpty()) return@withContext
             val me = repository.getOrCreateIdentity()
             if (me.nostrPrivateKeyHex.isBlank()) return@withContext
-            val photoPeers = repository.getApprovedServerPeersForPhotosOnce()
+            val blockedHexes = repository.getBlockedPeersOnce().mapNotNull { it.nostrPubHex?.lowercase() }.toSet()
             val payload = JSONObject().apply {
                 put("nx", "edit_post")
-                put("targetId", postId)
-                put("newCaption", newCaption)
+                put("targetId", post.id)
+                put("newCaption", post.caption)
                 put("ts", System.currentTimeMillis())
             }.toString()
-            val recipientKeys = (photoPeers.mapNotNull { it.nostrPubHex } + me.nostrPublicKeyHex)
-                .filter { it.isNotBlank() }
+
+            val audienceIds = post.audiencePeerId
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                .orEmpty()
+            val targetHexes = if (audienceIds.isEmpty()) {
+                val hasImage = !post.imagePath.isNullOrBlank() || !post.remoteImageUrl.isNullOrBlank()
+                val basePeers = if (hasImage) {
+                    repository.getApprovedServerPeersForPhotosOnce()
+                } else {
+                    repository.getApprovedServerPeersOnce()
+                }
+                basePeers.mapNotNull { it.nostrPubHex }
+            } else {
+                audienceIds.flatMap { id ->
+                    val target = repository.getPeerById(id) ?: repository.getPeerByNostrPubHex(id)
+                    when {
+                        target == null || target.isBlocked -> emptyList()
+                        target.isGroup -> repository.resolveGroupMemberHexes(target)
+                        else -> listOfNotNull(target.nostrPubHex)
+                    }
+                }
+            }
+            val recipientKeys = (targetHexes
+                .filter { it.isNotBlank() && it.lowercase() !in blockedHexes } + me.nostrPublicKeyHex)
+                .map { it.trim().lowercase() }
+                .filter { hex -> hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' } }
                 .distinct()
-            for (recipientHex in recipientKeys) {
-                val ev = NostrCrypto.createGiftWrappedEvent(
+            publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
+                NostrCrypto.createGiftWrappedEvent(
                     senderPrivHex = me.nostrPrivateKeyHex,
                     recipientPubHex = recipientHex,
                     content = payload,
                     rumorTags = listOf(listOf("p", recipientHex))
                 )
-                for (relay in relays) {
-                    nostrClient.publishEvent(relay.url, ev)
-                }
             }
         }
 
@@ -1047,16 +1454,127 @@ class FederationManager(
         val recipientKeys = (targetFriendHexes + me.nostrPublicKeyHex)
             .filter { it.isNotBlank() }
             .distinct()
-        for (recipientHex in recipientKeys) {
-            val ev = NostrCrypto.createGiftWrappedEvent(
+        publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
+            NostrCrypto.createGiftWrappedEvent(
                 senderPrivHex = me.nostrPrivateKeyHex,
                 recipientPubHex = recipientHex,
                 content = payload,
                 rumorTags = listOf(listOf("p", recipientHex))
             )
-            for (relay in relays) {
-                nostrClient.publishEvent(relay.url, ev)
+        }
+    }
+
+    private suspend fun resolveFeedActionRecipients(
+        post: fr.galaxie.quarrel.data.local.FeedPostEntity,
+        myPubHex: String
+    ): List<String> {
+        val me = repository.getOrCreateIdentity()
+        val blockedHexes = repository.getBlockedPeersOnce()
+            .mapNotNull { it.nostrPubHex?.trim()?.lowercase() }
+            .toSet()
+        val targetHexes = mutableListOf<String>()
+        val audienceIds = post.audiencePeerId
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+
+        if (audienceIds.isEmpty()) {
+            val hasImage = !post.imagePath.isNullOrBlank() || !post.remoteImageUrl.isNullOrBlank()
+            val basePeers = if (hasImage) {
+                repository.getApprovedServerPeersForPhotosOnce()
+            } else {
+                repository.getApprovedServerPeersOnce()
             }
+            basePeers.mapNotNull { it.nostrPubHex }.forEach { targetHexes.add(it) }
+            post.authorNostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+        } else {
+            val isMine = post.authorId == me.peerId ||
+                post.authorNostrPubHex.equals(myPubHex, ignoreCase = true)
+            if (isMine) {
+                for (id in audienceIds) {
+                    val p = repository.getPeerById(id) ?: repository.getPeerByNostrPubHex(id)
+                    if (p != null && !p.isBlocked) {
+                        if (p.isGroup) {
+                            targetHexes.addAll(repository.resolveGroupMemberHexes(p))
+                        } else {
+                            p.nostrPubHex?.let { targetHexes.add(it) }
+                        }
+                    }
+                }
+            } else {
+                val firstPeer = repository.getPeerById(audienceIds.first())
+                    ?: repository.getPeerByNostrPubHex(audienceIds.first())
+                if (firstPeer != null && firstPeer.isGroup && !firstPeer.isBlocked) {
+                    targetHexes.addAll(repository.resolveGroupMemberHexes(firstPeer))
+                }
+                post.authorNostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+            }
+        }
+
+        return (targetHexes + myPubHex)
+            .map { it.trim().lowercase() }
+            .filter { hex ->
+                hex.length == 64 &&
+                    hex.all { it in '0'..'9' || it in 'a'..'f' } &&
+                    hex !in blockedHexes
+            }
+            .distinct()
+    }
+
+    suspend fun broadcastPostCommentToServers(
+        post: fr.galaxie.quarrel.data.local.FeedPostEntity,
+        comment: fr.galaxie.quarrel.data.local.PostCommentEntity
+    ) = withContext(Dispatchers.IO) {
+        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        if (relays.isEmpty()) return@withContext
+        val me = repository.getOrCreateIdentity()
+        if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+
+        val payload = JSONObject().apply {
+            put("nx", "comment_post")
+            put("id", comment.id)
+            put("postId", post.id)
+            put("authorName", me.displayName)
+            put("text", comment.text)
+            put("ts", comment.timestamp)
+        }.toString()
+
+        val recipientKeys = resolveFeedActionRecipients(post, me.nostrPublicKeyHex)
+        publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
+            NostrCrypto.createGiftWrappedEvent(
+                senderPrivHex = me.nostrPrivateKeyHex,
+                recipientPubHex = recipientHex,
+                content = payload,
+                rumorTags = listOf(listOf("p", recipientHex))
+            )
+        }
+    }
+
+    suspend fun broadcastDeleteCommentToServers(
+        post: fr.galaxie.quarrel.data.local.FeedPostEntity,
+        commentId: String
+    ) = withContext(Dispatchers.IO) {
+        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        if (relays.isEmpty()) return@withContext
+        val me = repository.getOrCreateIdentity()
+        if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+
+        val payload = JSONObject().apply {
+            put("nx", "delete_comment_post")
+            put("commentId", commentId)
+            put("postId", post.id)
+            put("ts", System.currentTimeMillis())
+        }.toString()
+
+        val recipientKeys = resolveFeedActionRecipients(post, me.nostrPublicKeyHex)
+        publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
+            NostrCrypto.createGiftWrappedEvent(
+                senderPrivHex = me.nostrPrivateKeyHex,
+                recipientPubHex = recipientHex,
+                content = payload,
+                rumorTags = listOf(listOf("p", recipientHex))
+            )
         }
     }
 
@@ -1075,53 +1593,45 @@ class FederationManager(
         val me = repository.getOrCreateIdentity()
         val msgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val compactImg = imageBytes?.let { compressForEncryptedRelay(it) }
         val replyThumbBytes = repository.prepareCompactReplyThumbnail(replyImagePath)
 
         if (peer.isGroup) {
-            val memberHexes = repository.extractGroupMemberHexes(peer)
+            val memberHexes = repository.resolveGroupMemberHexes(peer)
                 .filter { !it.equals(me.nostrPublicKeyHex, ignoreCase = true) }
             val allHexes = (memberHexes + me.nostrPublicKeyHex.lowercase()).distinct()
-            val innerJson = JSONObject().apply {
-                put("nx", "group_chat")
-                put("groupId", peer.peerId)
-                put("groupName", peer.displayName)
-                put("members", JSONArray(allHexes))
-                put("senderName", me.displayName)
-                put("id", msgId)
-                put("text", plaintext)
-                put("ts", now)
-                if (replyToId != null) put("replyToId", replyToId)
-                if (replyPreview != null) put("replyPreview", replyPreview)
-                if (replyThumbBytes != null) {
-                    put("replyImg", Base64.encodeToString(replyThumbBytes, Base64.NO_WRAP))
-                }
-                if (compactImg != null) {
-                    put("img", Base64.encodeToString(compactImg, Base64.NO_WRAP))
-                }
-            }.toString()
-
-            var sentCount = 0
-            if (relays.isNotEmpty() && memberHexes.isNotEmpty()) {
-                for (memberHex in memberHexes) {
-                    val ev = NostrCrypto.createGiftWrappedEvent(
-                        senderPrivHex = me.nostrPrivateKeyHex,
-                        recipientPubHex = memberHex,
-                        content = innerJson,
-                        rumorTags = listOf(listOf("p", memberHex))
-                    )
-                    for (relay in relays) {
-                        if (nostrClient.publishEvent(relay.url, ev).isSuccess) sentCount++
+            val (innerJson, compactImg) = buildJsonWithBoundedImage(imageBytes) { imgB64 ->
+                JSONObject().apply {
+                    put("nx", "group_chat")
+                    put("groupId", peer.peerId)
+                    put("groupName", peer.displayName)
+                    put("members", JSONArray(allHexes))
+                    put("senderName", me.displayName)
+                    put("id", msgId)
+                    put("text", plaintext)
+                    put("ts", now)
+                    if (replyToId != null) put("replyToId", replyToId)
+                    if (replyPreview != null) put("replyPreview", replyPreview)
+                    if (replyThumbBytes != null) {
+                        put("replyImg", Base64.encodeToString(replyThumbBytes, Base64.NO_WRAP))
                     }
-                }
-                if (sentCount > 0 && me.nostrPublicKeyHex.isNotBlank()) {
-                    val selfCopy = NostrCrypto.createGiftWrappedEvent(
+                    if (imgB64.isNotBlank()) {
+                        put("img", imgB64)
+                    }
+                }.toString()
+            }
+
+            var relaysReached = 0
+            if (relays.isNotEmpty() && memberHexes.isNotEmpty()) {
+                val allTargets = (memberHexes + me.nostrPublicKeyHex)
+                    .filter { it.isNotBlank() }
+                    .distinctBy { it.lowercase() }
+                relaysReached = publishPerRecipientInParallel(relays, allTargets) { targetHex ->
+                    NostrCrypto.createGiftWrappedEvent(
                         senderPrivHex = me.nostrPrivateKeyHex,
-                        recipientPubHex = me.nostrPublicKeyHex,
+                        recipientPubHex = targetHex,
                         content = innerJson,
-                        rumorTags = listOf(listOf("p", me.nostrPublicKeyHex))
+                        rumorTags = listOf(listOf("p", targetHex))
                     )
-                    relays.firstOrNull()?.let { nostrClient.publishEvent(it.url, selfCopy) }
                 }
             }
             repository.saveOutgoingServerChat(
@@ -1130,7 +1640,7 @@ class FederationManager(
                 text = plaintext,
                 imageBytes = compactImg ?: imageBytes,
                 timestampMillis = now,
-                delivered = sentCount > 0 || memberHexes.isEmpty(),
+                delivered = relaysReached > 0 || memberHexes.isEmpty(),
                 replyToId = replyToId,
                 replyPreview = replyPreview,
                 replyImagePath = replyImagePath
@@ -1144,20 +1654,22 @@ class FederationManager(
             return@withContext Result.failure(IllegalStateException("Aucun serveur activé dans Paramètres"))
         }
 
-        val innerJson = JSONObject().apply {
-            put("nx", "chat")
-            put("id", msgId)
-            put("text", plaintext)
-            put("ts", now)
-            if (replyToId != null) put("replyToId", replyToId)
-            if (replyPreview != null) put("replyPreview", replyPreview)
-            if (replyThumbBytes != null) {
-                put("replyImg", Base64.encodeToString(replyThumbBytes, Base64.NO_WRAP))
-            }
-            if (compactImg != null) {
-                put("img", Base64.encodeToString(compactImg, Base64.NO_WRAP))
-            }
-        }.toString()
+        val (innerJson, compactImg) = buildJsonWithBoundedImage(imageBytes) { imgB64 ->
+            JSONObject().apply {
+                put("nx", "chat")
+                put("id", msgId)
+                put("text", plaintext)
+                put("ts", now)
+                if (replyToId != null) put("replyToId", replyToId)
+                if (replyPreview != null) put("replyPreview", replyPreview)
+                if (replyThumbBytes != null) {
+                    put("replyImg", Base64.encodeToString(replyThumbBytes, Base64.NO_WRAP))
+                }
+                if (imgB64.isNotBlank()) {
+                    put("img", imgB64)
+                }
+            }.toString()
+        }
 
         val ev = NostrCrypto.createGiftWrappedEvent(
             senderPrivHex = me.nostrPrivateKeyHex,
@@ -1166,21 +1678,25 @@ class FederationManager(
             rumorTags = listOf(listOf("p", theirPubHex))
         )
 
-        var sentCount = 0
-        for (relay in relays) {
-            if (nostrClient.publishEvent(relay.url, ev).isSuccess) {
-                sentCount++
-            }
-        }
-        // Self-copy Gift Wrap so sent messages remain recoverable on nsec restore without leaking metadata
-        if (sentCount > 0 && me.nostrPublicKeyHex.isNotBlank()) {
-            val selfCopy = NostrCrypto.createGiftWrappedEvent(
+        val selfCopy = if (me.nostrPublicKeyHex.isNotBlank()) {
+            NostrCrypto.createGiftWrappedEvent(
                 senderPrivHex = me.nostrPrivateKeyHex,
                 recipientPubHex = me.nostrPublicKeyHex,
                 content = innerJson,
                 rumorTags = listOf(listOf("p", theirPubHex))
             )
-            relays.firstOrNull()?.let { nostrClient.publishEvent(it.url, selfCopy) }
+        } else null
+
+        val sentCount = coroutineScope {
+            relays.map { relay ->
+                async {
+                    val mainOk = nostrClient.publishEvent(relay.url, ev).isSuccess
+                    if (mainOk && selfCopy != null) {
+                        async { nostrClient.publishEvent(relay.url, selfCopy) }
+                    }
+                    if (mainOk) 1 else 0
+                }
+            }.awaitAll().sum()
         }
 
         repository.saveOutgoingServerChat(
@@ -1206,32 +1722,22 @@ class FederationManager(
         if (relays.isEmpty()) return@withContext
         val me = repository.getOrCreateIdentity()
         val recipients = if (peer.isGroup) {
-            repository.extractGroupMemberHexes(peer)
+            repository.resolveGroupMemberHexes(peer)
                 .filter { !it.equals(me.nostrPublicKeyHex, ignoreCase = true) }
         } else {
             listOfNotNull(peer.nostrPubHex)
         }
         val text = payload.toString()
-        var sentAny = false
-        for (targetHex in recipients) {
-            val ev = NostrCrypto.createGiftWrappedEvent(
+        val allTargets = (recipients + me.nostrPublicKeyHex)
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        publishPerRecipientInParallel(relays, allTargets) { targetHex ->
+            NostrCrypto.createGiftWrappedEvent(
                 senderPrivHex = me.nostrPrivateKeyHex,
                 recipientPubHex = targetHex,
                 content = text,
                 rumorTags = listOf(listOf("p", targetHex))
             )
-            for (relay in relays) {
-                if (nostrClient.publishEvent(relay.url, ev).isSuccess) sentAny = true
-            }
-        }
-        if (sentAny && me.nostrPublicKeyHex.isNotBlank()) {
-            val selfCopy = NostrCrypto.createGiftWrappedEvent(
-                senderPrivHex = me.nostrPrivateKeyHex,
-                recipientPubHex = me.nostrPublicKeyHex,
-                content = text,
-                rumorTags = listOf(listOf("p", me.nostrPublicKeyHex))
-            )
-            relays.firstOrNull()?.let { nostrClient.publishEvent(it.url, selfCopy) }
         }
     }
 
@@ -1245,26 +1751,23 @@ class FederationManager(
             val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
             if (relays.isEmpty()) return@withContext
             val me = repository.getOrCreateIdentity()
+            if (me.nostrPrivateKeyHex.isBlank()) return@withContext
             val payload = JSONObject().apply {
                 put("nx", "presence")
                 put("online", isOnline)
-                put("status", presenceStatus)
+                put("status", if (isOnline) "online" else "offline")
                 put("activityType", activityType)
                 put("activityDetail", activityDetail)
                 put("ts", System.currentTimeMillis())
             }.toString()
-            val friends = repository.getApprovedServerPeersOnce()
-            for (friend in friends) {
-                val hex = friend.nostrPubHex ?: continue
-                val ev = NostrCrypto.createGiftWrappedEvent(
+            val recipientHexes = repository.getApprovedServerPeersOnce().mapNotNull { it.nostrPubHex }
+            publishPerRecipientInParallel(relays, recipientHexes) { hex ->
+                NostrCrypto.createGiftWrappedEvent(
                     senderPrivHex = me.nostrPrivateKeyHex,
                     recipientPubHex = hex,
                     content = payload,
                     rumorTags = listOf(listOf("p", hex))
                 )
-                for (relay in relays) {
-                    nostrClient.publishEvent(relay.url, ev)
-                }
             }
         }
 
@@ -1273,6 +1776,7 @@ class FederationManager(
             val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
             if (relays.isEmpty()) return@withContext
             val me = repository.getOrCreateIdentity()
+            if (me.nostrPrivateKeyHex.isBlank()) return@withContext
             val payload = JSONObject().apply {
                 put("nx", "location")
                 if (lat != null && lon != null) {
@@ -1282,43 +1786,62 @@ class FederationManager(
                 put("label", label)
                 put("ts", System.currentTimeMillis())
             }.toString()
-            val friends = repository.getApprovedServerPeersOnce()
-            for (friend in friends) {
-                val hex = friend.nostrPubHex ?: continue
-                val ev = NostrCrypto.createGiftWrappedEvent(
+            val recipientHexes = repository.getApprovedServerPeersOnce().mapNotNull { it.nostrPubHex }
+            publishPerRecipientInParallel(relays, recipientHexes) { hex ->
+                NostrCrypto.createGiftWrappedEvent(
                     senderPrivHex = me.nostrPrivateKeyHex,
                     recipientPubHex = hex,
                     content = payload,
                     rumorTags = listOf(listOf("p", hex))
                 )
-                for (relay in relays) {
-                    nostrClient.publishEvent(relay.url, ev)
-                }
             }
         }
+
+    suspend fun broadcastMyProfileToApprovedPeers() = withContext(Dispatchers.IO) {
+        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        val me = repository.getOrCreateIdentity()
+        if (relays.isEmpty() || me.nostrPrivateKeyHex.isBlank()) return@withContext
+        val avBytes = repository.getMyCompactAvatarBytes()
+        val avB64 = avBytes?.takeIf { it.size <= 14_000 }?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: ""
+        val payload = JSONObject().apply {
+            put("nx", "profile")
+            put("name", me.displayName)
+            put("handle", if (me.useHandle) me.normalizedHandle else "")
+            if (avB64.isNotBlank()) put("avatar", avB64)
+            put("ts", System.currentTimeMillis())
+        }.toString()
+        val recipientHexes = repository.getApprovedServerPeersOnce().mapNotNull { it.nostrPubHex }
+        publishPerRecipientInParallel(relays, recipientHexes) { hex ->
+            NostrCrypto.createGiftWrappedEvent(
+                senderPrivHex = me.nostrPrivateKeyHex,
+                recipientPubHex = hex,
+                content = payload,
+                rumorTags = listOf(listOf("p", hex))
+            )
+        }
+    }
 
     suspend fun broadcastMyAvatarToApprovedPeers(avatarBytes: ByteArray) =
         withContext(Dispatchers.IO) {
             val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
             if (relays.isEmpty()) return@withContext
             val me = repository.getOrCreateIdentity()
-            val payload = JSONObject().apply {
-                put("nx", "avatar")
-                put("img", Base64.encodeToString(avatarBytes, Base64.NO_WRAP))
-                put("ts", System.currentTimeMillis())
-            }.toString()
-            val friends = repository.getApprovedServerPeersOnce()
-            for (friend in friends) {
-                val hex = friend.nostrPubHex ?: continue
-                val ev = NostrCrypto.createGiftWrappedEvent(
+            if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+            val (payload, _) = buildJsonWithBoundedImage(avatarBytes) { imgB64 ->
+                JSONObject().apply {
+                    put("nx", "avatar")
+                    put("img", imgB64)
+                    put("ts", System.currentTimeMillis())
+                }.toString()
+            }
+            val recipientHexes = repository.getApprovedServerPeersOnce().mapNotNull { it.nostrPubHex }
+            publishPerRecipientInParallel(relays, recipientHexes) { hex ->
+                NostrCrypto.createGiftWrappedEvent(
                     senderPrivHex = me.nostrPrivateKeyHex,
                     recipientPubHex = hex,
                     content = payload,
                     rumorTags = listOf(listOf("p", hex))
                 )
-                for (relay in relays) {
-                    nostrClient.publishEvent(relay.url, ev)
-                }
             }
         }
 
@@ -1350,16 +1873,13 @@ class FederationManager(
             }
         }.toString()
 
-        for (targetHex in recipients) {
-            val ev = NostrCrypto.createGiftWrappedEvent(
+        publishPerRecipientInParallel(relays, recipients) { targetHex ->
+            NostrCrypto.createGiftWrappedEvent(
                 senderPrivHex = me.nostrPrivateKeyHex,
                 recipientPubHex = targetHex,
                 content = payload,
                 rumorTags = listOf(listOf("p", targetHex))
             )
-            for (relay in relays) {
-                nostrClient.publishEvent(relay.url, ev)
-            }
         }
     }
 
@@ -1385,16 +1905,13 @@ class FederationManager(
             }
         }.toString()
 
-        for (targetHex in remainingHexes) {
-            val ev = NostrCrypto.createGiftWrappedEvent(
+        publishPerRecipientInParallel(relays, remainingHexes) { targetHex ->
+            NostrCrypto.createGiftWrappedEvent(
                 senderPrivHex = me.nostrPrivateKeyHex,
                 recipientPubHex = targetHex,
                 content = payload,
                 rumorTags = listOf(listOf("p", targetHex))
             )
-            for (relay in relays) {
-                nostrClient.publishEvent(relay.url, ev)
-            }
         }
     }
 
@@ -1411,7 +1928,7 @@ class FederationManager(
                 put("handle", me.normalizedHandle)
             }
             put("peerId", me.peerId)
-            if (avBytes != null) {
+            if (avBytes != null && avBytes.size <= 14_000) {
                 put("avatar", Base64.encodeToString(avBytes, Base64.NO_WRAP))
             }
         }.toString()
@@ -1421,18 +1938,13 @@ class FederationManager(
             content = helloJson,
             rumorTags = listOf(listOf("p", theirNostrPubHex))
         )
-        for (relay in relays) {
-            nostrClient.publishEvent(relay.url, ev)
-        }
+        publishEventToRelaysInParallel(relays, ev)
+
         if (me.isOnboarded) {
-            val effectiveStatus = when {
-                me.discordUserId.isNotBlank() && me.discordStatus != "offline" -> me.discordStatus
-                else -> "online"
-            }
             val presenceJson = JSONObject().apply {
                 put("nx", "presence")
                 put("online", true)
-                put("status", effectiveStatus)
+                put("status", "online")
                 put("activityType", if (me.shareActivityStatus) me.activityType else "")
                 put("activityDetail", if (me.shareActivityStatus) me.activityDetail else "")
                 put("ts", System.currentTimeMillis())
@@ -1443,9 +1955,7 @@ class FederationManager(
                 content = presenceJson,
                 rumorTags = listOf(listOf("p", theirNostrPubHex))
             )
-            for (relay in relays) {
-                nostrClient.publishEvent(relay.url, presenceEv)
-            }
+            publishEventToRelaysInParallel(relays, presenceEv)
         }
     }
 
@@ -1633,34 +2143,75 @@ class FederationManager(
             Result.success(sorted)
         }
 
-    private fun compressForEncryptedRelay(jpegBytes: ByteArray): ByteArray {
+    internal fun buildJsonWithBoundedImage(
+        imageBytes: ByteArray?,
+        buildJson: (imgB64: String) -> String
+    ): Pair<String, ByteArray?> {
+        if (imageBytes == null || imageBytes.isEmpty()) {
+            return buildJson("") to null
+        }
+        val emptyJson = buildJson("")
+        val baseBytesSize = emptyJson.toByteArray(StandardCharsets.UTF_8).size
+        // Base64 expands 3 bytes -> 4 bytes plus JSON escaping/field overhead
+        val maxRawBudget = (((MAX_GIFT_WRAP_RUMOR_BYTES - baseBytesSize) * 3) / 4) - 128
+        if (maxRawBudget < 1024) {
+            return emptyJson to null
+        }
+
+        val compressed = compressForEncryptedRelay(imageBytes, maxRawBudget.coerceAtMost(27_000))
+        val candidateB64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+        val candidateJson = buildJson(candidateB64)
+        if (candidateJson.toByteArray(StandardCharsets.UTF_8).size <= MAX_GIFT_WRAP_RUMOR_BYTES) {
+            return candidateJson to compressed
+        }
+        // Final fallback pass at strict budget
+        val tight = compressForEncryptedRelay(imageBytes, (maxRawBudget * 3) / 4)
+        val tightB64 = Base64.encodeToString(tight, Base64.NO_WRAP)
+        val tightJson = buildJson(tightB64)
+        return if (tightJson.toByteArray(StandardCharsets.UTF_8).size <= MAX_GIFT_WRAP_RUMOR_BYTES) {
+            tightJson to tight
+        } else {
+            emptyJson to null
+        }
+    }
+
+    internal fun compressForEncryptedRelay(jpegBytes: ByteArray, maxBytes: Int = 26_000): ByteArray {
         return runCatching {
-            val raw = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return jpegBytes
-            val maxDim = 640
-            val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).toFloat()
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(
-                    raw,
-                    (raw.width * scale).toInt().coerceAtLeast(1),
-                    (raw.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
-            } else raw
+            val raw = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+                ?: return jpegBytes.takeIf { it.size <= maxBytes } ?: ByteArray(0)
+            var bestBytes = ByteArray(0)
+            for (maxDim in listOf(640, 480, 360, 260, 180)) {
+                val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).coerceAtLeast(1).toFloat()
+                val scaled = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        raw,
+                        (raw.width * scale).toInt().coerceAtLeast(1),
+                        (raw.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else raw
 
-            // Always re-encode to strip all EXIF/GPS/device metadata and fit within NIP-44 64KB limit
-            var quality = 70
-            var resultBytes: ByteArray
-            do {
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
-                resultBytes = out.toByteArray()
-                quality -= 12
-            } while (resultBytes.size > 36_000 && quality >= 22)
+                // Always re-encode to strip all EXIF/GPS/device metadata and fit NIP-44 GiftWrap budget
+                var quality = 70
+                var resultBytes: ByteArray
+                do {
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                    resultBytes = out.toByteArray()
+                    quality -= 12
+                } while (resultBytes.size > maxBytes && quality >= 16)
 
-            if (scaled != raw) scaled.recycle()
+                if (scaled != raw) scaled.recycle()
+                if (bestBytes.isEmpty() || resultBytes.size < bestBytes.size) {
+                    bestBytes = resultBytes
+                }
+                if (bestBytes.size <= maxBytes) break
+            }
             raw.recycle()
-            resultBytes
-        }.getOrDefault(jpegBytes)
+            bestBytes
+        }.getOrElse {
+            jpegBytes.takeIf { it.size <= maxBytes } ?: ByteArray(0)
+        }
     }
 
     suspend fun startMastodonOAuth(server: ServerEntity): Result<String> = withContext(Dispatchers.IO) {

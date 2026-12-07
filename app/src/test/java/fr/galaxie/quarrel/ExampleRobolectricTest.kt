@@ -355,4 +355,273 @@ class ExampleRobolectricTest {
             assertTrue(post.isLikedByMe)
         }
     }
+
+    @Test
+    fun `location ttl is 24h and prunes expired peer and own locations`() {
+        assertEquals(24L * 60L * 60L * 1000L, NexoRepository.LOCATION_TTL_MS)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                val now = 1_770_000_000_000L
+                val expiredTs = now - NexoRepository.LOCATION_TTL_MS - 1_000L
+                val freshTs = now - 60_000L
+
+                db.peerDao().upsertPeer(
+                    PeerEntity(
+                        peerId = "peer_old_loc",
+                        displayName = "Alice",
+                        publicKeyBase64 = "pk1",
+                        isApproved = true,
+                        latitude = 48.8566,
+                        longitude = 2.3522,
+                        locationLabel = "Paris",
+                        locationUpdatedAt = expiredTs
+                    )
+                )
+                db.peerDao().upsertPeer(
+                    PeerEntity(
+                        peerId = "peer_fresh_loc",
+                        displayName = "Bob",
+                        publicKeyBase64 = "pk2",
+                        isApproved = true,
+                        latitude = 45.764,
+                        longitude = 4.8357,
+                        locationLabel = "Lyon",
+                        locationUpdatedAt = freshTs
+                    )
+                )
+
+                repository.pruneExpiredLocations(nowMillis = now)
+
+                val oldPeer = db.peerDao().getPeerById("peer_old_loc")!!
+                assertNull(oldPeer.latitude)
+                assertNull(oldPeer.longitude)
+                assertEquals("", oldPeer.locationLabel)
+                assertEquals(0L, oldPeer.locationUpdatedAt)
+
+                val freshPeer = db.peerDao().getPeerById("peer_fresh_loc")!!
+                assertNotNull(freshPeer.latitude)
+                assertEquals("Lyon", freshPeer.locationLabel)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `bounded photo post json stays within nip44 gift wrap limit and unwraps cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+        val fedManager = fr.galaxie.quarrel.federation.FederationManager(repository)
+
+        try {
+            val bmp = android.graphics.Bitmap.createBitmap(1200, 1200, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bmp)
+            val paint = android.graphics.Paint()
+            for (y in 0 until 1200 step 40) {
+                paint.color = if ((y / 40) % 2 == 0) android.graphics.Color.CYAN else android.graphics.Color.MAGENTA
+                canvas.drawRect(0f, y.toFloat(), 1200f, (y + 40).toFloat(), paint)
+            }
+            val jpegStream = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, jpegStream)
+            val largeImageBytes = jpegStream.toByteArray()
+
+            val (innerJson, _) = fedManager.buildJsonWithBoundedImage(largeImageBytes) { imgB64 ->
+                JSONObject().apply {
+                    put("nx", "post")
+                    put("id", "photo_bound_1")
+                    put("authorName", "Alice")
+                    put("caption", "Photo entre amis")
+                    put("img", imgB64)
+                    put("audienceType", "direct")
+                    put("audienceId", "bob_id")
+                }.toString()
+            }
+
+            assertTrue(innerJson.toByteArray(Charsets.UTF_8).size <= fr.galaxie.quarrel.federation.FederationManager.MAX_GIFT_WRAP_RUMOR_BYTES)
+            assertTrue(JSONObject(innerJson).optString("img").isNotEmpty())
+
+            val alice = NostrCrypto.generateKeyPair()
+            val bob = NostrCrypto.generateKeyPair()
+            val wrap = NostrCrypto.createGiftWrappedEvent(
+                senderPrivHex = alice.privateKeyHex,
+                recipientPubHex = bob.publicKeyHex,
+                content = innerJson
+            )
+            val unwrapped = NostrCrypto.unwrapGiftWrap(bob.privateKeyHex, wrap.toJsonObject())
+            assertNotNull(unwrapped)
+            assertEquals("Photo entre amis", JSONObject(unwrapped!!.content).optString("caption"))
+            assertEquals("photo_bound_1", JSONObject(unwrapped.content).optString("id"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `out-of-order remote post edit applies when post arrives later`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                val alice = NostrCrypto.generateKeyPair()
+                val bob = NostrCrypto.generateKeyPair()
+                db.peerDao().upsertPeer(
+                    PeerEntity(
+                        peerId = "peer_alice",
+                        displayName = "Alice",
+                        publicKeyBase64 = "pk_alice",
+                        nostrPubHex = alice.publicKeyHex,
+                        isApproved = true
+                    )
+                )
+
+                // Edit arrives BEFORE the original post (out-of-order Nostr/P2P delivery)
+                val queued = repository.applyOrQueueRemotePostEdit(
+                    postId = "post_ooo_1",
+                    senderKeys = setOf(alice.publicKeyHex, "peer_alice"),
+                    newCaption = "Texte corrigé",
+                    editTsMillis = 5000L
+                )
+                assertTrue(queued)
+
+                // Now the original post arrives with the initial caption
+                val saved = repository.saveIncomingServerPost(
+                    postId = "post_ooo_1",
+                    senderPubHex = alice.publicKeyHex,
+                    authorName = "Alice",
+                    caption = "Texte initial",
+                    filterName = null,
+                    imageBytes = null,
+                    serverUrl = "wss://nos.lol",
+                    timestampMillis = 4000L
+                )
+                assertTrue(saved)
+
+                val stored = db.feedPostDao().getPostById("post_ooo_1")!!
+                assertEquals("Texte corrigé", stored.caption)
+                assertTrue(stored.isEdited)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `targeted multi-peer post payload strips co-recipient names and ids for peers`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            val bob = PeerEntity(
+                peerId = "peer_bob",
+                displayName = "Bob",
+                publicKeyBase64 = "pk_bob",
+                isApproved = true
+            )
+            val carol = PeerEntity(
+                peerId = "peer_carol",
+                displayName = "Carol",
+                publicKeyBase64 = "pk_carol",
+                isApproved = true
+            )
+            val post = FeedPostEntity(
+                id = "post_multi_secret",
+                authorId = "me",
+                authorName = "Alice",
+                caption = "Secret partagé",
+                timestamp = 10_000L,
+                audiencePeerId = "${bob.peerId},${carol.peerId}",
+                audienceLabel = "Bob, Carol"
+            )
+
+            val bobPayload = repository.buildPostPayloadJson(post, imageBytes = null, forPeer = bob)
+            assertFalse(bobPayload.contains("Carol"))
+            assertFalse(bobPayload.contains("peer_carol"))
+            assertFalse(bobPayload.contains("peer_bob"))
+            assertEquals("peer", JSONObject(bobPayload).optString("audienceType"))
+            assertEquals("Privé", JSONObject(bobPayload).optString("audienceLabel"))
+
+            val ownerPayload = repository.buildPostPayloadJson(post, imageBytes = null, forPeer = null)
+            assertTrue(ownerPayload.contains("Bob, Carol"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `feed post comments save, enforce delete authorization, and cascade on post delete`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                val me = repository.getOrCreateIdentity()
+                val post = FeedPostEntity(
+                    id = "post_comments_1",
+                    authorId = me.peerId,
+                    authorName = me.displayName,
+                    authorNostrPubHex = me.nostrPublicKeyHex,
+                    caption = "Soirée jeux",
+                    timestamp = 10_000L
+                )
+                db.feedPostDao().insertPost(post)
+
+                val added = repository.addLocalFeedComment(post.id, "Trop cool !")
+                assertNotNull(added)
+                assertTrue(
+                    repository.saveIncomingFeedComment(
+                        commentId = "c_bob_1",
+                        postId = post.id,
+                        senderId = "peer_bob",
+                        senderName = "Bob",
+                        senderPubHex = "b".repeat(64),
+                        text = "J'arrive !",
+                        timestamp = 10_500L
+                    )
+                )
+                assertEquals(2, db.postCommentDao().getCommentsForPost(post.id).size)
+
+                // Random third-party cannot delete Bob's comment on my post
+                assertFalse(repository.deleteFeedCommentIfAuthorized("c_bob_1", setOf("peer_eve")))
+                assertEquals(2, db.postCommentDao().getCommentsForPost(post.id).size)
+
+                // Post author can moderate/delete Bob's comment
+                assertTrue(repository.deleteFeedCommentIfAuthorized("c_bob_1", setOf(me.peerId)))
+                assertEquals(1, db.postCommentDao().getCommentsForPost(post.id).size)
+
+                // Deleting post cascades remaining comments
+                repository.deletePost(post.id)
+                assertTrue(db.postCommentDao().getCommentsForPost(post.id).isEmpty())
+            }
+        } finally {
+            db.close()
+        }
+    }
 }
+
+
+

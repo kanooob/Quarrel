@@ -4,7 +4,13 @@ import fr.galaxie.quarrel.crypto.HandleCodec
 import fr.galaxie.quarrel.crypto.NostrCrypto
 import fr.galaxie.quarrel.crypto.NostrSignedEvent
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -15,6 +21,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class RelayInfo(
@@ -32,6 +39,14 @@ data class NostrEncryptedEnvelope(
     val rawEventJson: JSONObject? = null
 )
 
+data class NostrEphemeralEvent(
+    val eventId: String,
+    val senderPubHex: String,
+    val recipientPubHex: String,
+    val encryptedContent: String,
+    val createdAtMillis: Long
+)
+
 data class NostrDirectoryProfile(
     val pubHex: String,
     val npub: String,
@@ -46,8 +61,196 @@ class NostrRelayClient(
         .connectTimeout(7, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(7, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 ) {
+    private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private class LiveConnection(
+        val relayUrl: String
+    ) {
+        @Volatile var webSocket: WebSocket? = null
+        @Volatile var isOpen: Boolean = false
+        @Volatile var stopped: Boolean = false
+        var reconnectJob: Job? = null
+        val pendingOk = ConcurrentHashMap<String, CompletableDeferred<Result<String>>>()
+    }
+
+    private val liveConnections = ConcurrentHashMap<String, LiveConnection>()
+    @Volatile private var activeLiveKey: String = ""
+
+    fun startLiveSubscriptions(
+        relayUrls: List<String>,
+        myPubHex: String,
+        onEnvelope: (String, NostrEncryptedEnvelope) -> Unit,
+        onEphemeral: ((String, NostrEphemeralEvent) -> Unit)? = null
+    ) {
+        val cleanPub = myPubHex.trim().lowercase()
+        val normalizedUrls = relayUrls.map { normalizeRelayUrl(it) }.distinct()
+        if (cleanPub.length != 64 || normalizedUrls.isEmpty()) {
+            stopLiveSubscriptions()
+            return
+        }
+        val newKey = "$cleanPub|${normalizedUrls.sorted().joinToString(",")}"
+        val alreadyHealthy = activeLiveKey == newKey &&
+            normalizedUrls.all { liveConnections[it]?.stopped == false }
+        if (alreadyHealthy) return
+
+        stopLiveSubscriptions()
+        activeLiveKey = newKey
+
+        for (url in normalizedUrls) {
+            val conn = LiveConnection(url)
+            liveConnections[url] = conn
+            connectLiveRelay(conn, cleanPub, onEnvelope, onEphemeral)
+        }
+    }
+
+    fun stopLiveSubscriptions() {
+        activeLiveKey = ""
+        val entries = liveConnections.values.toList()
+        liveConnections.clear()
+        for (conn in entries) {
+            conn.stopped = true
+            conn.isOpen = false
+            conn.reconnectJob?.cancel()
+            conn.pendingOk.values.forEach { d ->
+                if (!d.isCompleted) d.complete(Result.failure(Exception("Connexion fermée")))
+            }
+            conn.pendingOk.clear()
+            runCatching { conn.webSocket?.close(1000, "stop") }
+            conn.webSocket = null
+        }
+    }
+
+    private fun connectLiveRelay(
+        conn: LiveConnection,
+        myPubHex: String,
+        onEnvelope: (String, NostrEncryptedEnvelope) -> Unit,
+        onEphemeral: ((String, NostrEphemeralEvent) -> Unit)?,
+        attempt: Int = 0
+    ) {
+        if (conn.stopped) return
+        val request = Request.Builder().url(conn.relayUrl).build()
+        val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (conn.stopped) {
+                    webSocket.close(1000, "stopped")
+                    return
+                }
+                conn.webSocket = webSocket
+                conn.isOpen = true
+                val nowSec = System.currentTimeMillis() / 1000L
+                val subGw = "nx_live_gw_${UUID.randomUUID().toString().take(6)}"
+                val subDm = "nx_live_dm_${UUID.randomUUID().toString().take(6)}"
+                val subEph = "nx_live_eph_${UUID.randomUUID().toString().take(6)}"
+
+                // Cover NIP-59 randomized created_at (-48h jitter) + real-time push
+                val reqGw = JSONArray().apply {
+                    put("REQ")
+                    put(subGw)
+                    put(JSONObject().apply {
+                        put("kinds", JSONArray(listOf(1059)))
+                        put("#p", JSONArray(listOf(myPubHex)))
+                        put("since", (nowSec - 180_000L).coerceAtLeast(0L))
+                        put("limit", 250)
+                    })
+                }
+                val reqDm = JSONArray().apply {
+                    put("REQ")
+                    put(subDm)
+                    put(JSONObject().apply {
+                        put("kinds", JSONArray(listOf(4)))
+                        put("#p", JSONArray(listOf(myPubHex)))
+                        put("since", (nowSec - 3_600L).coerceAtLeast(0L))
+                        put("limit", 100)
+                    })
+                }
+                val reqEph = JSONArray().apply {
+                    put("REQ")
+                    put(subEph)
+                    put(JSONObject().apply {
+                        put("kinds", JSONArray(listOf(24242)))
+                        put("#p", JSONArray(listOf(myPubHex)))
+                    })
+                }
+                webSocket.send(reqGw.toString())
+                webSocket.send(reqDm.toString())
+                webSocket.send(reqEph.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                runCatching {
+                    val arr = JSONArray(text)
+                    when (arr.optString(0)) {
+                        "EVENT" -> {
+                            val ev = arr.optJSONObject(2) ?: return
+                            when (ev.optInt("kind", -1)) {
+                                1059 -> parseGiftWrapEnvelope(ev)?.let { onEnvelope(conn.relayUrl, it) }
+                                4 -> parseEnvelope(ev)?.let { onEnvelope(conn.relayUrl, it) }
+                                24242 -> parseEphemeralEvent(ev)?.let { onEphemeral?.invoke(conn.relayUrl, it) }
+                            }
+                        }
+                        "OK" -> {
+                            val eventId = arr.optString(1)
+                            val accepted = arr.optBoolean(2, false)
+                            val reason = arr.optString(3, "")
+                            val deferred = conn.pendingOk.remove(eventId)
+                            if (deferred != null && !deferred.isCompleted) {
+                                if (accepted) {
+                                    deferred.complete(Result.success(eventId))
+                                } else {
+                                    deferred.complete(Result.failure(Exception(reason.ifBlank { "Refusé par le relais" })))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                conn.isOpen = false
+                conn.webSocket = null
+                failPendingOks(conn, "Relais déconnecté")
+                scheduleLiveReconnect(conn, myPubHex, onEnvelope, onEphemeral, attempt + 1)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                conn.isOpen = false
+                conn.webSocket = null
+                failPendingOks(conn, t.localizedMessage ?: "Erreur WebSocket")
+                scheduleLiveReconnect(conn, myPubHex, onEnvelope, onEphemeral, attempt + 1)
+            }
+        })
+        conn.webSocket = ws
+    }
+
+    private fun failPendingOks(conn: LiveConnection, reason: String) {
+        val keys = conn.pendingOk.keys().toList()
+        for (k in keys) {
+            conn.pendingOk.remove(k)?.let { d ->
+                if (!d.isCompleted) d.complete(Result.failure(Exception(reason)))
+            }
+        }
+    }
+
+    private fun scheduleLiveReconnect(
+        conn: LiveConnection,
+        myPubHex: String,
+        onEnvelope: (String, NostrEncryptedEnvelope) -> Unit,
+        onEphemeral: ((String, NostrEphemeralEvent) -> Unit)?,
+        nextAttempt: Int
+    ) {
+        if (conn.stopped) return
+        conn.reconnectJob?.cancel()
+        conn.reconnectJob = liveScope.launch {
+            val backoffMs = (1_500L shl nextAttempt.coerceAtMost(4)).coerceAtMost(20_000L)
+            delay(backoffMs)
+            if (!conn.stopped && isActive) {
+                connectLiveRelay(conn, myPubHex, onEnvelope, onEphemeral, nextAttempt)
+            }
+        }
+    }
     fun normalizeRelayUrl(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         return when {
@@ -547,6 +750,33 @@ class NostrRelayClient(
     ): Result<String> = withContext(Dispatchers.IO) {
         val normalized = normalizeRelayUrl(relayUrl)
         val eventId = signedEvent.id
+
+        // Reuse already-open persistent live socket when ready for lowest latency
+        val liveConn = liveConnections[normalized]
+        val liveWs = liveConn?.takeIf { !it.stopped && it.isOpen }?.webSocket
+        if (liveConn != null && liveWs != null) {
+            val deferred = CompletableDeferred<Result<String>>()
+            liveConn.pendingOk[eventId] = deferred
+            val queued = runCatching {
+                liveWs.send("[\"EVENT\",${signedEvent.toJsonString()}]")
+            }.getOrDefault(false)
+            if (queued) {
+                val res = withTimeoutOrNull(4500L) { deferred.await() }
+                liveConn.pendingOk.remove(eventId)
+                if (res != null && res.isSuccess) {
+                    return@withContext res
+                }
+                if (res != null && res.isFailure && liveConn.isOpen) {
+                    val msg = res.exceptionOrNull()?.message.orEmpty()
+                    if (msg != "Relais déconnecté" && msg != "Connexion fermée") {
+                        return@withContext res
+                    }
+                }
+            } else {
+                liveConn.pendingOk.remove(eventId)
+            }
+        }
+
         val done = CompletableDeferred<Result<String>>()
 
         val request = Request.Builder().url(normalized).build()
@@ -586,6 +816,18 @@ class NostrRelayClient(
             return@withContext Result.failure(Exception("Relais $normalized n'a pas confirmé à temps"))
         }
         return@withContext res
+    }
+
+    fun publishEphemeralFast(
+        relayUrl: String,
+        signedEvent: NostrSignedEvent
+    ): Boolean {
+        val normalized = normalizeRelayUrl(relayUrl)
+        val liveConn = liveConnections[normalized]
+        val liveWs = liveConn?.takeIf { !it.stopped && it.isOpen }?.webSocket ?: return false
+        return runCatching {
+            liveWs.send("[\"EVENT\",${signedEvent.toJsonString()}]")
+        }.getOrDefault(false)
     }
 
     private fun parseEnvelope(ev: JSONObject): NostrEncryptedEnvelope? {
@@ -635,6 +877,29 @@ class NostrRelayClient(
             createdAtMillis = ev.optLong("created_at", 0L) * 1000L,
             isGiftWrapped = true,
             rawEventJson = ev
+        )
+    }
+
+    private fun parseEphemeralEvent(ev: JSONObject): NostrEphemeralEvent? {
+        val id = ev.optString("id").takeIf { it.isNotBlank() } ?: return null
+        val sender = ev.optString("pubkey").takeIf { it.length == 64 }?.lowercase() ?: return null
+        val content = ev.optString("content", "").takeIf { it.isNotBlank() } ?: return null
+        val tags = ev.optJSONArray("tags") ?: JSONArray()
+        var recipient = ""
+        for (i in 0 until tags.length()) {
+            val tag = tags.optJSONArray(i) ?: continue
+            if (tag.optString(0) == "p") {
+                recipient = tag.optString(1).lowercase()
+                break
+            }
+        }
+        if (recipient.isBlank()) return null
+        return NostrEphemeralEvent(
+            eventId = id,
+            senderPubHex = sender,
+            recipientPubHex = recipient,
+            encryptedContent = content,
+            createdAtMillis = ev.optLong("created_at", 0L) * 1000L
         )
     }
 

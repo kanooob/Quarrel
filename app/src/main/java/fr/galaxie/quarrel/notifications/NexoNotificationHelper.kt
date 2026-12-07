@@ -17,8 +17,11 @@ import fr.galaxie.quarrel.R
 object NexoNotificationHelper {
     const val CHANNEL_MESSAGES = "nexo_messages"
     const val CHANNEL_REQUESTS = "nexo_friend_requests"
+    const val CHANNEL_CALLS = "nexo_calls"
     const val EXTRA_OPEN_PEER_ID = "open_peer_id"
     const val EXTRA_OPEN_TAB = "open_tab"
+    const val EXTRA_CALL_ID = "call_id"
+    const val EXTRA_CALL_ACTION = "call_action"
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -37,8 +40,17 @@ object NexoNotificationHelper {
             ).apply {
                 description = context.getString(R.string.notif_channel_requests_desc)
             }
+            val callsChannel = NotificationChannel(
+                CHANNEL_CALLS,
+                context.getString(R.string.notif_channel_calls),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.notif_channel_calls_desc)
+                enableVibration(true)
+            }
             mgr.createNotificationChannel(messagesChannel)
             mgr.createNotificationChannel(requestsChannel)
+            mgr.createNotificationChannel(callsChannel)
         }
     }
 
@@ -168,6 +180,79 @@ object NexoNotificationHelper {
 
         runCatching {
             NotificationManagerCompat.from(context).notify(("req_$peerId").hashCode(), notification)
+        }
+    }
+
+    fun notifyIncomingCall(
+        context: Context,
+        callId: String,
+        peerId: String,
+        callerName: String
+    ) {
+        if (!hasNotificationPermission(context)) return
+        ensureChannels(context)
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_PEER_ID, peerId)
+            putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_CALL_ACTION, "open")
+        }
+        val acceptIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_PEER_ID, peerId)
+            putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_CALL_ACTION, "accept")
+        }
+        val rejectIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CALL_ID, callId)
+            putExtra(EXTRA_CALL_ACTION, "reject")
+        }
+
+        val notifId = ("call_$callId").hashCode()
+        val openPending = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val acceptPending = PendingIntent.getActivity(
+            context,
+            notifId + 1,
+            acceptIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val rejectPending = PendingIntent.getActivity(
+            context,
+            notifId + 2,
+            rejectIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_CALLS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(0xFF23A55A.toInt())
+            .setContentTitle("Appel audio entrant")
+            .setContentText("$callerName vous appelle sur Quarrel")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setOngoing(true)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .addAction(0, "Répondre", acceptPending)
+            .addAction(0, "Refuser", rejectPending)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notifId, notification)
+        }
+    }
+
+    fun cancelCallNotification(context: Context, callId: String) {
+        if (callId.isBlank()) return
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(("call_$callId").hashCode())
         }
     }
 }

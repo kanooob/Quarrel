@@ -66,6 +66,9 @@ class P2pEngine(
     @Volatile
     private var isStarted = false
 
+    @Volatile
+    var onCallPacketReceived: ((senderId: String, json: JSONObject) -> Unit)? = null
+
     fun start() {
         if (isStarted) return
         isStarted = true
@@ -158,6 +161,18 @@ class P2pEngine(
                         repository.updatePeerEndpoint(senderId, effectiveHost, effectivePort, true)
                         if (senderNostrPubHex.length == 64 || senderHandle.isNotBlank()) {
                             repository.linkPeerNostrIdentity(senderId, senderNostrPubHex, senderHandle)
+                        }
+                        if (!existing.hasCustomNickname && senderName.isNotBlank() && senderName != existing.displayName) {
+                            repository.addOrUpdatePeer(
+                                peerId = existing.peerId,
+                                displayName = senderName,
+                                publicKeyBase64 = existing.publicKeyBase64,
+                                host = effectiveHost,
+                                port = effectivePort,
+                                nostrPubHex = senderNostrPubHex.ifBlank { existing.nostrPubHex.orEmpty() },
+                                handle = senderHandle.ifBlank { existing.handle },
+                                isApproved = true
+                            )
                         }
                     } else if (existing == null && senderPub.isNotBlank()) {
                         addPendingPeerRequest(
@@ -267,6 +282,25 @@ class P2pEngine(
                             }
                         }
                     }
+
+                    "CALL_PACKET" -> {
+                        val peer = repository.getPeerById(senderId)
+                        val payloadStr = request.optString("payload", "")
+                        val accepted = if (peer != null && peer.isApproved && !peer.isBlocked && payloadStr.isNotBlank()) {
+                            val payloadJson = runCatching { JSONObject(payloadStr) }.getOrNull()
+                            if (payloadJson != null) {
+                                onCallPacketReceived?.invoke(peer.peerId, payloadJson)
+                                true
+                            } else false
+                        } else false
+                        val reply = JSONObject().apply {
+                            put("type", "ACK")
+                            put("accepted", accepted)
+                        }
+                        writer.write(reply.toString())
+                        writer.newLine()
+                        writer.flush()
+                    }
                 }
             }
         }
@@ -361,7 +395,11 @@ class P2pEngine(
         }
     }
 
-    suspend fun sendControlPacketToPeer(peerId: String, ctrlJson: JSONObject) {
+    suspend fun sendControlPacketToPeer(
+        peerId: String,
+        ctrlJson: JSONObject,
+        queueIfOffline: Boolean = false
+    ) {
         withContext(Dispatchers.IO) {
             val peer = repository.getPeerById(peerId) ?: return@withContext
             if (peer.publicKeyBase64.isBlank()) return@withContext
@@ -383,7 +421,12 @@ class P2pEngine(
                 createdAt = System.currentTimeMillis(),
                 delivered = false
             )
-            pushPacketToPeer(peer, pkt)
+            if (queueIfOffline) {
+                repository.saveOutboxPacket(pkt)
+            }
+            if (pushPacketToPeer(peer, pkt) && queueIfOffline) {
+                repository.markPacketsAcked(listOf(pkt.packetId))
+            }
         }
     }
 
@@ -419,6 +462,51 @@ class P2pEngine(
             }
         }
     }
+
+    suspend fun pushPacketsForPost(packets: List<OutboxPacketEntity>): Int = withContext(Dispatchers.IO) {
+        var deliveredCount = 0
+        for (packet in packets) {
+            val peer = repository.getPeerById(packet.targetPeerId) ?: continue
+            if (pushPacketToPeer(peer, packet)) {
+                repository.markPacketsAcked(listOf(packet.packetId))
+                deliveredCount++
+            }
+        }
+        deliveredCount
+    }
+
+    suspend fun sendCallPacketToPeer(peer: PeerEntity, payload: JSONObject): Boolean =
+        withContext(Dispatchers.IO) {
+            if (peer.lastHost.isBlank() || peer.lastPort <= 0) return@withContext false
+            val me = repository.getOrCreateIdentity()
+            runCatching {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(peer.lastHost, peer.lastPort), 1800)
+                    socket.soTimeout = 1800
+                    val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream()))
+                    val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                    val msg = JSONObject().apply {
+                        put("type", "CALL_PACKET")
+                        put("senderId", me.peerId)
+                        put("senderName", me.displayName)
+                        put("senderPubKey", me.publicKeyBase64)
+                        put("senderPort", _status.value.listenPort)
+                        if (me.nostrPublicKeyHex.isNotBlank()) {
+                            put("senderNostrPubHex", me.nostrPublicKeyHex.lowercase())
+                        }
+                        if (me.handle.isNotBlank()) {
+                            put("senderHandle", me.handle)
+                        }
+                        put("payload", payload.toString())
+                    }
+                    writer.write(msg.toString())
+                    writer.newLine()
+                    writer.flush()
+                    val line = reader.readLine() ?: return@runCatching false
+                    JSONObject(line).optBoolean("accepted", false)
+                }
+            }.getOrDefault(false)
+        }
 
     fun triggerSyncNow() {
         scope.launch {
@@ -488,8 +576,21 @@ class P2pEngine(
                         repository.updatePeerEndpoint(peer.peerId, peer.lastHost, peer.lastPort, true)
                         val ackHex = reply.optString("senderNostrPubHex", "").trim().lowercase()
                         val ackHandle = reply.optString("senderHandle", "").trim()
+                        val ackName = reply.optString("senderName", "").trim()
                         if (ackHex.length == 64 || ackHandle.isNotBlank()) {
                             repository.linkPeerNostrIdentity(peer.peerId, ackHex, ackHandle)
+                        }
+                        if (!peer.hasCustomNickname && ackName.isNotBlank() && ackName != peer.displayName) {
+                            repository.addOrUpdatePeer(
+                                peerId = peer.peerId,
+                                displayName = ackName,
+                                publicKeyBase64 = peer.publicKeyBase64,
+                                host = peer.lastHost,
+                                port = peer.lastPort,
+                                nostrPubHex = ackHex.ifBlank { peer.nostrPubHex.orEmpty() },
+                                handle = ackHandle.ifBlank { peer.handle },
+                                isApproved = true
+                            )
                         }
                     }
                 }

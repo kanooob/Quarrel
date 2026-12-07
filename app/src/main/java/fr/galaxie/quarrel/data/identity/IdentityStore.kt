@@ -45,6 +45,7 @@ data class LocalIdentity(
     val avatarPath: String? = null,
     val activityType: String = "",
     val activityDetail: String = "",
+    val activitySource: String = "",
     val shareActivityStatus: Boolean = true,
     val showStreaksAndScore: Boolean = true,
     val shareLocation: Boolean = false,
@@ -55,6 +56,8 @@ data class LocalIdentity(
     val myLatitude: Double? = null,
     val myLongitude: Double? = null,
     val myLocationLabel: String = "",
+    val myLocationUpdatedAt: Long = 0L,
+    val lastSeenFeedTimestamp: Long = 0L,
     val photosSentCount: Int = 0,
     val photosReceivedCount: Int = 0,
     val messagesSentCount: Int = 0,
@@ -124,6 +127,7 @@ private data class SavedAccountRecord(
     val avatarPath: String?,
     val activityType: String,
     val activityDetail: String,
+    val activitySource: String = "",
     val shareActivityStatus: Boolean,
     val showStreaksAndScore: Boolean,
     val shareLocation: Boolean,
@@ -134,6 +138,8 @@ private data class SavedAccountRecord(
     val myLatitude: Double?,
     val myLongitude: Double?,
     val myLocationLabel: String,
+    val myLocationUpdatedAt: Long = 0L,
+    val lastSeenFeedTimestamp: Long = 0L,
     val photosSentCount: Int,
     val photosReceivedCount: Int,
     val messagesSentCount: Int,
@@ -170,6 +176,7 @@ private data class SavedAccountRecord(
         if (avatarPath != null) put("avatarPath", avatarPath)
         put("activityType", activityType)
         put("activityDetail", activityDetail)
+        put("activitySource", activitySource)
         put("shareActivityStatus", shareActivityStatus)
         put("showStreaksAndScore", showStreaksAndScore)
         put("shareLocation", shareLocation)
@@ -180,6 +187,8 @@ private data class SavedAccountRecord(
         if (myLatitude != null) put("myLatitude", myLatitude)
         if (myLongitude != null) put("myLongitude", myLongitude)
         put("myLocationLabel", myLocationLabel)
+        put("myLocationUpdatedAt", myLocationUpdatedAt)
+        put("lastSeenFeedTimestamp", lastSeenFeedTimestamp)
         put("photosSentCount", photosSentCount)
         put("photosReceivedCount", photosReceivedCount)
         put("messagesSentCount", messagesSentCount)
@@ -241,6 +250,7 @@ private data class SavedAccountRecord(
                 avatarPath = obj.optString("avatarPath", "").takeIf { it.isNotBlank() && it != "null" },
                 activityType = obj.optString("activityType", ""),
                 activityDetail = obj.optString("activityDetail", ""),
+                activitySource = obj.optString("activitySource", ""),
                 shareActivityStatus = obj.optBoolean("shareActivityStatus", true),
                 showStreaksAndScore = obj.optBoolean("showStreaksAndScore", true),
                 shareLocation = obj.optBoolean("shareLocation", false),
@@ -251,6 +261,8 @@ private data class SavedAccountRecord(
                 myLatitude = if (obj.has("myLatitude") && !obj.isNull("myLatitude")) obj.optDouble("myLatitude") else null,
                 myLongitude = if (obj.has("myLongitude") && !obj.isNull("myLongitude")) obj.optDouble("myLongitude") else null,
                 myLocationLabel = obj.optString("myLocationLabel", ""),
+                myLocationUpdatedAt = obj.optLong("myLocationUpdatedAt", 0L),
+                lastSeenFeedTimestamp = obj.optLong("lastSeenFeedTimestamp", 0L),
                 photosSentCount = obj.optInt("photosSentCount", 0),
                 photosReceivedCount = obj.optInt("photosReceivedCount", 0),
                 messagesSentCount = obj.optInt("messagesSentCount", 0),
@@ -292,6 +304,7 @@ class IdentityStore(private val context: Context) {
     private val keyAvatarPath = stringPreferencesKey("avatar_path")
     private val keyActivityType = stringPreferencesKey("activity_type")
     private val keyActivityDetail = stringPreferencesKey("activity_detail")
+    private val keyActivitySource = stringPreferencesKey("activity_source")
     private val keyShareActivity = booleanPreferencesKey("share_activity_status")
     private val keyShareActivityDefaultMigrated = booleanPreferencesKey("share_activity_default_migrated_v1")
     private val keyShowStreaksAndScore = booleanPreferencesKey("show_streaks_and_score")
@@ -303,6 +316,8 @@ class IdentityStore(private val context: Context) {
     private val keyMyLat = doublePreferencesKey("my_latitude")
     private val keyMyLon = doublePreferencesKey("my_longitude")
     private val keyMyLocLabel = stringPreferencesKey("my_location_label")
+    private val keyMyLocUpdatedAt = longPreferencesKey("my_location_updated_at")
+    private val keyLastSeenFeedTs = longPreferencesKey("last_seen_feed_timestamp")
     private val keyPhotosSent = intPreferencesKey("score_photos_sent")
     private val keyPhotosReceived = intPreferencesKey("score_photos_received")
     private val keyMsgsSent = intPreferencesKey("score_msgs_sent")
@@ -391,6 +406,7 @@ class IdentityStore(private val context: Context) {
             avatarPath = prefs[keyAvatarPath]?.takeIf { it.isNotBlank() },
             activityType = prefs[keyActivityType] ?: "",
             activityDetail = prefs[keyActivityDetail] ?: "",
+            activitySource = prefs[keyActivitySource] ?: "",
             shareActivityStatus = prefs[keyShareActivity] ?: true,
             showStreaksAndScore = prefs[keyShowStreaksAndScore] ?: true,
             shareLocation = prefs[keyShareLocation] ?: false,
@@ -401,6 +417,8 @@ class IdentityStore(private val context: Context) {
             myLatitude = prefs[keyMyLat],
             myLongitude = prefs[keyMyLon],
             myLocationLabel = prefs[keyMyLocLabel] ?: "",
+            myLocationUpdatedAt = prefs[keyMyLocUpdatedAt] ?: 0L,
+            lastSeenFeedTimestamp = prefs[keyLastSeenFeedTs] ?: 0L,
             photosSentCount = prefs[keyPhotosSent] ?: 0,
             photosReceivedCount = prefs[keyPhotosReceived] ?: 0,
             messagesSentCount = prefs[keyMsgsSent] ?: 0,
@@ -444,6 +462,7 @@ class IdentityStore(private val context: Context) {
             avatarPath = id.avatarPath,
             activityType = id.activityType,
             activityDetail = id.activityDetail,
+            activitySource = id.activitySource,
             shareActivityStatus = id.shareActivityStatus,
             showStreaksAndScore = id.showStreaksAndScore,
             shareLocation = id.shareLocation,
@@ -454,6 +473,8 @@ class IdentityStore(private val context: Context) {
             myLatitude = id.myLatitude,
             myLongitude = id.myLongitude,
             myLocationLabel = id.myLocationLabel,
+            myLocationUpdatedAt = id.myLocationUpdatedAt,
+            lastSeenFeedTimestamp = id.lastSeenFeedTimestamp,
             photosSentCount = id.photosSentCount,
             photosReceivedCount = id.photosReceivedCount,
             messagesSentCount = id.messagesSentCount,
@@ -492,6 +513,7 @@ class IdentityStore(private val context: Context) {
         if (rec.avatarPath.isNullOrBlank()) prefs.remove(keyAvatarPath) else prefs[keyAvatarPath] = rec.avatarPath
         prefs[keyActivityType] = rec.activityType
         prefs[keyActivityDetail] = rec.activityDetail
+        prefs[keyActivitySource] = rec.activitySource
         prefs[keyShareActivity] = rec.shareActivityStatus
         prefs[keyShowStreaksAndScore] = rec.showStreaksAndScore
         prefs[keyShareLocation] = rec.shareLocation
@@ -502,11 +524,14 @@ class IdentityStore(private val context: Context) {
         if (rec.myLatitude != null && rec.myLongitude != null) {
             prefs[keyMyLat] = rec.myLatitude
             prefs[keyMyLon] = rec.myLongitude
+            prefs[keyMyLocUpdatedAt] = rec.myLocationUpdatedAt
         } else {
             prefs.remove(keyMyLat)
             prefs.remove(keyMyLon)
+            prefs.remove(keyMyLocUpdatedAt)
         }
         prefs[keyMyLocLabel] = rec.myLocationLabel
+        prefs[keyLastSeenFeedTs] = rec.lastSeenFeedTimestamp
         prefs[keyPhotosSent] = rec.photosSentCount
         prefs[keyPhotosReceived] = rec.photosReceivedCount
         prefs[keyMsgsSent] = rec.messagesSentCount
@@ -820,11 +845,23 @@ class IdentityStore(private val context: Context) {
         }
     }
 
-    suspend fun setActivityStatus(type: String, detail: String) {
+    suspend fun setActivityStatus(type: String, detail: String, source: String = "") {
         context.identityDataStore.edit { prefs ->
             prefs[keyActivityType] = type
             prefs[keyActivityDetail] = detail.trim().take(80)
+            prefs[keyActivitySource] = if (type.isBlank()) "" else source
             syncActiveRecordIntoSavedList(prefs)
+        }
+    }
+
+    suspend fun setLastSeenFeedTimestamp(timestampMillis: Long) {
+        if (timestampMillis <= 0L) return
+        context.identityDataStore.edit { prefs ->
+            val current = prefs[keyLastSeenFeedTs] ?: 0L
+            if (timestampMillis > current) {
+                prefs[keyLastSeenFeedTs] = timestampMillis
+                syncActiveRecordIntoSavedList(prefs)
+            }
         }
     }
 
@@ -885,10 +922,12 @@ class IdentityStore(private val context: Context) {
                 prefs[keyMyLat] = lat
                 prefs[keyMyLon] = lon
                 prefs[keyMyLocLabel] = label
+                prefs[keyMyLocUpdatedAt] = System.currentTimeMillis()
             } else {
                 prefs.remove(keyMyLat)
                 prefs.remove(keyMyLon)
                 prefs.remove(keyMyLocLabel)
+                prefs.remove(keyMyLocUpdatedAt)
             }
             syncActiveRecordIntoSavedList(prefs)
         }

@@ -479,7 +479,7 @@ fun ServersScreen(
                                         peerId = identity.peerId,
                                         avatarPath = identity.avatarPath,
                                         isOnline = isSelfOnline,
-                                        presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                        presenceStatus = if (isSelfOnline) "online" else "offline",
                                         size = 50.dp
                                     )
                                     Column(modifier = Modifier.weight(1f)) {

@@ -281,6 +281,17 @@ data class FeedPostEntity(
     val likedByJson: String = "[]"
 )
 
+@Entity(tableName = "post_comments")
+data class PostCommentEntity(
+    @PrimaryKey val id: String,
+    val postId: String,
+    val authorId: String,
+    val authorName: String,
+    val authorNostrPubHex: String? = null,
+    val text: String,
+    val timestamp: Long
+)
+
 @Entity(tableName = "outbox_packets")
 data class OutboxPacketEntity(
     @PrimaryKey val packetId: String,

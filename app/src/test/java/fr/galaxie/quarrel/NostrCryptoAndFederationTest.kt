@@ -115,7 +115,7 @@ class NostrCryptoAndFederationTest {
         )
         assertFalse(identity.publicDirectoryEnabled)
         assertFalse(identity.shareLocation)
-        assertFalse(identity.shareActivityStatus)
+        assertTrue(identity.shareActivityStatus)
         assertTrue(identity.enableExternalFilters)
     }
 
@@ -267,4 +267,261 @@ class NostrCryptoAndFederationTest {
         )
         assertEquals("[]", post.likedByJson)
     }
+
+    @Test
+    fun `targeted post audience matching covers single peer, multi peer, and group members`() {
+        val bobHex = "a".repeat(64)
+        val carolHex = "b".repeat(64)
+        val group = fr.galaxie.quarrel.data.local.PeerEntity(
+            peerId = "group_team",
+            displayName = "Team",
+            publicKeyBase64 = "",
+            lastHost = "Groupe chiffré",
+            lastPort = 0,
+            isApproved = true,
+            isGroup = true,
+            groupMembersJson = """{"hexes":["$bobHex"],"peerIds":["peer_carol"]}"""
+        )
+        val blockedGroup = group.copy(peerId = "group_blocked", isBlocked = true)
+        val groups = mapOf(group.peerId to group, blockedGroup.peerId to blockedGroup)
+
+        // Unrestricted post matches any approved peer
+        assertTrue(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = null,
+                targetPeerId = "peer_bob",
+                targetNostrPubHex = bobHex,
+                groupsById = groups
+            )
+        )
+        // Multi-peer targeted post matches listed peers only
+        assertTrue(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = "peer_alice, peer_bob",
+                targetPeerId = "peer_bob",
+                targetNostrPubHex = bobHex,
+                groupsById = groups
+            )
+        )
+        assertFalse(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = "peer_alice, peer_bob",
+                targetPeerId = "peer_dave",
+                targetNostrPubHex = "c".repeat(64),
+                groupsById = groups
+            )
+        )
+        // Group targeted post matches member by hex or peerId, and excludes non-members / blocked groups
+        assertTrue(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = "group_team",
+                targetPeerId = "p2p_bob",
+                targetNostrPubHex = bobHex,
+                groupsById = groups
+            )
+        )
+        assertTrue(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = "group_team",
+                targetPeerId = "peer_carol",
+                targetNostrPubHex = carolHex,
+                groupsById = groups
+            )
+        )
+        assertFalse(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = "group_team",
+                targetPeerId = "peer_dave",
+                targetNostrPubHex = "c".repeat(64),
+                groupsById = groups
+            )
+        )
+        assertFalse(
+            fr.galaxie.quarrel.data.repository.NexoRepository.isPostAudienceMatchForPeer(
+                audiencePeerId = "group_blocked",
+                targetPeerId = "p2p_bob",
+                targetNostrPubHex = bobHex,
+                groupsById = groups
+            )
+        )
+    }
+
+    @Test
+    fun `nip59 gift wrap preserves targeted group photo payload structure`() {
+        val alice = NostrCrypto.generateKeyPair()
+        val bob = NostrCrypto.generateKeyPair()
+        val payload = """{"nx":"post","id":"p_grp_1","authorName":"Alice","caption":"Pour vous","audienceType":"group","audienceId":"group_123","audienceLabel":"Amis Proches","groupName":"Amis Proches","groupMembers":["${alice.publicKeyHex}","${bob.publicKeyHex}"],"img":"AAAA"}"""
+
+        val giftWrap = NostrCrypto.createGiftWrappedEvent(
+            senderPrivHex = alice.privateKeyHex,
+            recipientPubHex = bob.publicKeyHex,
+            content = payload,
+            rumorTags = listOf(listOf("p", bob.publicKeyHex.lowercase()))
+        )
+
+        val serialized = giftWrap.toJsonString()
+        assertTrue(serialized.contains("\"kind\":1059"))
+        assertTrue(serialized.contains(bob.publicKeyHex.lowercase()))
+        // Ensure encrypted envelope does not leak plaintext group name or audienceType
+        assertFalse(serialized.contains("Amis Proches"))
+        assertFalse(serialized.contains("audienceType"))
+    }
+
+    @Test
+    fun `ima adpcm codec encodes and decodes pcm speech frames cleanly`() {
+        val sampleCount = 320
+        val input = ShortArray(sampleCount) { idx ->
+            (kotlin.math.sin(idx * 0.12) * 8000.0).toInt().toShort()
+        }
+        val encoded = fr.galaxie.quarrel.calls.ImaAdpcmCodec.encode(input, sampleCount)
+        assertEquals(6 + sampleCount / 2, encoded.size)
+
+        val decoded = fr.galaxie.quarrel.calls.ImaAdpcmCodec.decode(encoded)
+        assertEquals(sampleCount, decoded.size)
+        // After the ~20-sample ADPCM step-index warm-up from 0, steady-state error stays well bounded
+        val steadyStateMaxError = (25 until sampleCount).maxOf { kotlin.math.abs(input[it] - decoded[it]) }
+        assertTrue("Unexpected high steady-state ADPCM error: $steadyStateMaxError", steadyStateMaxError < 1200)
+    }
+
+    @Test
+    fun `partitionFeedPosts keeps unseen posts above and seen posts below`() {
+        val posts = listOf(
+            fr.galaxie.quarrel.data.local.FeedPostEntity(id = "p4", authorId = "a", authorName = "A", caption = "4", timestamp = 4000L),
+            fr.galaxie.quarrel.data.local.FeedPostEntity(id = "p3", authorId = "a", authorName = "A", caption = "3", timestamp = 3000L),
+            fr.galaxie.quarrel.data.local.FeedPostEntity(id = "p2", authorId = "a", authorName = "A", caption = "2", timestamp = 2000L),
+            fr.galaxie.quarrel.data.local.FeedPostEntity(id = "p1", authorId = "a", authorName = "A", caption = "1", timestamp = 1000L)
+        )
+
+        // When no seen watermark yet, all posts go in seen section so screen starts at top normally
+        val (noMarkUnseen, noMarkSeen) = fr.galaxie.quarrel.ui.screens.partitionFeedPosts(posts, 0L)
+        assertTrue(noMarkUnseen.isEmpty())
+        assertEquals(4, noMarkSeen.size)
+
+        // Watermark at 2000 -> p4, p3 are unseen (above divider), p2, p1 are seen (below divider)
+        val (unseen, seen) = fr.galaxie.quarrel.ui.screens.partitionFeedPosts(posts, 2000L)
+        assertEquals(listOf("p4", "p3"), unseen.map { it.id })
+        assertEquals(listOf("p2", "p1"), seen.map { it.id })
+    }
+
+    @Test
+    fun `filterFeedPosts filters by type, search query, and friend spotlight cleanly`() {
+        val alice = fr.galaxie.quarrel.data.local.PeerEntity(
+            peerId = "peer_alice",
+            displayName = "Alice Martin",
+            publicKeyBase64 = "pk_a",
+            nostrPubHex = "a".repeat(64),
+            isApproved = true
+        )
+        val bob = fr.galaxie.quarrel.data.local.PeerEntity(
+            peerId = "peer_bob",
+            displayName = "Bob",
+            publicKeyBase64 = "pk_b",
+            nostrPubHex = "b".repeat(64),
+            isApproved = true
+        )
+        val posts = listOf(
+            fr.galaxie.quarrel.data.local.FeedPostEntity(
+                id = "p_photo_alice",
+                authorId = alice.peerId,
+                authorName = "Alice Martin",
+                authorNostrPubHex = alice.nostrPubHex,
+                caption = "Plage au soleil",
+                imagePath = "/tmp/beach.jpg",
+                timestamp = 4000L
+            ),
+            fr.galaxie.quarrel.data.local.FeedPostEntity(
+                id = "p_text_bob",
+                authorId = bob.peerId,
+                authorName = "Bob",
+                authorNostrPubHex = bob.nostrPubHex,
+                caption = "Café du matin",
+                timestamp = 3000L
+            ),
+            fr.galaxie.quarrel.data.local.FeedPostEntity(
+                id = "p_priv_me",
+                authorId = "me",
+                authorName = "Moi",
+                authorNostrPubHex = "f".repeat(64),
+                caption = "Message privé",
+                audiencePeerId = "peer_alice",
+                timestamp = 2000L
+            )
+        )
+        val peers = listOf(alice, bob)
+
+        assertEquals(
+            listOf("p_photo_alice"),
+            fr.galaxie.quarrel.ui.screens.filterFeedPosts(
+                posts = posts,
+                filter = fr.galaxie.quarrel.ui.screens.FeedFilter.PHOTOS,
+                searchQuery = "",
+                selectedFriend = null,
+                myPeerId = "me",
+                myNostrPubHex = "f".repeat(64),
+                peers = peers
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf("p_text_bob", "p_priv_me"),
+            fr.galaxie.quarrel.ui.screens.filterFeedPosts(
+                posts = posts,
+                filter = fr.galaxie.quarrel.ui.screens.FeedFilter.TEXT,
+                searchQuery = "",
+                selectedFriend = null,
+                myPeerId = "me",
+                myNostrPubHex = "f".repeat(64),
+                peers = peers
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf("p_priv_me"),
+            fr.galaxie.quarrel.ui.screens.filterFeedPosts(
+                posts = posts,
+                filter = fr.galaxie.quarrel.ui.screens.FeedFilter.MINE,
+                searchQuery = "",
+                selectedFriend = null,
+                myPeerId = "me",
+                myNostrPubHex = "f".repeat(64),
+                peers = peers
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf("p_priv_me"),
+            fr.galaxie.quarrel.ui.screens.filterFeedPosts(
+                posts = posts,
+                filter = fr.galaxie.quarrel.ui.screens.FeedFilter.PRIVATE,
+                searchQuery = "",
+                selectedFriend = null,
+                myPeerId = "me",
+                myNostrPubHex = "f".repeat(64),
+                peers = peers
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf("p_text_bob"),
+            fr.galaxie.quarrel.ui.screens.filterFeedPosts(
+                posts = posts,
+                filter = fr.galaxie.quarrel.ui.screens.FeedFilter.ALL,
+                searchQuery = "café",
+                selectedFriend = null,
+                myPeerId = "me",
+                myNostrPubHex = "f".repeat(64),
+                peers = peers
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf("p_photo_alice"),
+            fr.galaxie.quarrel.ui.screens.filterFeedPosts(
+                posts = posts,
+                filter = fr.galaxie.quarrel.ui.screens.FeedFilter.ALL,
+                searchQuery = "",
+                selectedFriend = alice,
+                myPeerId = "me",
+                myNostrPubHex = "f".repeat(64),
+                peers = peers
+            ).map { it.id }
+        )
+    }
 }
+
+

@@ -212,7 +212,7 @@ fun MyProfileScreen(
                                     peerId = identity.peerId,
                                     avatarPath = identity.avatarPath,
                                     isOnline = isSelfOnline,
-                                    presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                    presenceStatus = if (isSelfOnline) "online" else "offline",
                                     size = 58.dp
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))

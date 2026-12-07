@@ -136,6 +136,9 @@ interface PeerDao {
     @Query("UPDATE peers SET activityType = '', activityDetail = '' WHERE isGroup = 0 AND isOnline = 0 AND activityType != '' AND activityUpdatedAt > 0 AND activityUpdatedAt < :staleBeforeMillis")
     suspend fun clearStalePeerActivities(staleBeforeMillis: Long)
 
+    @Query("UPDATE peers SET latitude = NULL, longitude = NULL, locationLabel = '', locationUpdatedAt = 0 WHERE locationUpdatedAt > 0 AND locationUpdatedAt < :cutoffMillis")
+    suspend fun clearExpiredPeerLocations(cutoffMillis: Long)
+
     @Query("UPDATE peers SET isOnline = 0, presenceStatus = CASE WHEN presenceStatus != '' THEN 'offline' ELSE '' END WHERE protocol = 'P2P'")
     suspend fun markAllOffline()
 
@@ -241,10 +244,10 @@ interface FeedPostDao {
     )
     fun observeApprovedFriendsFeed(myPeerId: String, myNostrPubHex: String): Flow<List<FeedPostEntity>>
 
-    @Query("SELECT * FROM feed_posts WHERE authorId = :myPeerId AND sourceType = 'P2P' AND timestamp > :since ORDER BY timestamp ASC")
+    @Query("SELECT * FROM feed_posts WHERE authorId = :myPeerId AND timestamp > :since ORDER BY timestamp ASC")
     suspend fun getMyPostsSince(myPeerId: String, since: Long): List<FeedPostEntity>
 
-    @Query("SELECT * FROM feed_posts WHERE authorId = :myPeerId AND sourceType = 'P2P' ORDER BY timestamp DESC")
+    @Query("SELECT * FROM feed_posts WHERE authorId = :myPeerId ORDER BY timestamp DESC")
     suspend fun getAllMyPosts(myPeerId: String): List<FeedPostEntity>
 
     @Query("SELECT id FROM feed_posts WHERE authorId = :authorId")
@@ -262,8 +265,11 @@ interface FeedPostDao {
     @Query("UPDATE feed_posts SET isLikedByMe = :liked, likesCount = :count, likedByJson = :likedByJson WHERE id = :postId")
     suspend fun updateLikeState(postId: String, liked: Boolean, count: Int, likedByJson: String)
 
-    @Query("UPDATE feed_posts SET authorName = :authorName, authorAvatarUrl = :avatarUrl WHERE authorNostrPubHex = :pubHex")
+    @Query("UPDATE feed_posts SET authorName = :authorName, authorAvatarUrl = :avatarUrl WHERE LOWER(authorNostrPubHex) = LOWER(:pubHex)")
     suspend fun updateNostrAuthorProfile(pubHex: String, authorName: String, avatarUrl: String?)
+
+    @Query("UPDATE feed_posts SET authorName = :authorName WHERE authorId = :myPeerId OR (:myPubHex != '' AND LOWER(authorNostrPubHex) = LOWER(:myPubHex))")
+    suspend fun updateMyPostsAuthorName(myPeerId: String, myPubHex: String, authorName: String)
 
     @Query("SELECT * FROM feed_posts WHERE id = :postId LIMIT 1")
     suspend fun getPostById(postId: String): FeedPostEntity?
@@ -340,3 +346,31 @@ interface ServerDao {
     @Query("DELETE FROM servers WHERE id = :id")
     suspend fun deleteServer(id: String)
 }
+
+@Dao
+interface PostCommentDao {
+    @Query("SELECT * FROM post_comments ORDER BY timestamp ASC")
+    fun observeAllComments(): Flow<List<PostCommentEntity>>
+
+    @Query("SELECT * FROM post_comments WHERE postId = :postId ORDER BY timestamp ASC")
+    suspend fun getCommentsForPost(postId: String): List<PostCommentEntity>
+
+    @Query("SELECT * FROM post_comments WHERE id = :commentId LIMIT 1")
+    suspend fun getCommentById(commentId: String): PostCommentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertComment(comment: PostCommentEntity): Long
+
+    @Query("DELETE FROM post_comments WHERE id = :commentId")
+    suspend fun deleteCommentById(commentId: String)
+
+    @Query("DELETE FROM post_comments WHERE postId = :postId")
+    suspend fun deleteCommentsForPost(postId: String)
+
+    @Query("UPDATE post_comments SET authorName = :authorName WHERE LOWER(authorNostrPubHex) = LOWER(:pubHex)")
+    suspend fun updateNostrAuthorName(pubHex: String, authorName: String)
+
+    @Query("UPDATE post_comments SET authorName = :authorName WHERE authorId = :myPeerId OR (:myPubHex != '' AND LOWER(authorNostrPubHex) = LOWER(:myPubHex))")
+    suspend fun updateMyCommentsAuthorName(myPeerId: String, myPubHex: String, authorName: String)
+}
+

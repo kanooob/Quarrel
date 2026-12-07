@@ -23,6 +23,8 @@ import fr.galaxie.quarrel.data.local.PacketKind
 import fr.galaxie.quarrel.data.local.PeerDao
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.PeerProtocol
+import fr.galaxie.quarrel.data.local.PostCommentDao
+import fr.galaxie.quarrel.data.local.PostCommentEntity
 import fr.galaxie.quarrel.data.local.PostSourceType
 import fr.galaxie.quarrel.data.local.ServerDao
 import fr.galaxie.quarrel.data.local.ServerEntity
@@ -60,6 +62,12 @@ class NexoRepository(
     private val feedDao: FeedPostDao get() = currentDb().feedPostDao()
     private val outboxDao: OutboxDao get() = currentDb().outboxDao()
     private val serverDao: ServerDao get() = currentDb().serverDao()
+    private val postCommentDao: PostCommentDao get() = currentDb().postCommentDao()
+
+    private val pendingPostEditsPrefs by lazy {
+        context.getSharedPreferences("quarrel_pending_post_edits", Context.MODE_PRIVATE)
+    }
+    private val pendingPostEditsLock = Any()
 
     private val mediaDir: File by lazy {
         File(context.filesDir, "media").apply { mkdirs() }
@@ -79,6 +87,7 @@ class NexoRepository(
     val allMessagesFlow: Flow<List<ChatMessageEntity>> = activeDbFlow.flatMapLatest { it.chatMessageDao().observeAllMessages() }
     val pendingOutboxCountFlow: Flow<Int> = activeDbFlow.flatMapLatest { it.outboxDao().observeTotalPendingCount() }
     val serversFlow: Flow<List<ServerEntity>> = activeDbFlow.flatMapLatest { it.serverDao().observeAllServers() }
+    val allFeedCommentsFlow: Flow<List<PostCommentEntity>> = activeDbFlow.flatMapLatest { it.postCommentDao().observeAllComments() }
 
     fun observeApprovedFriendsFeed(myPeerId: String, myNostrPubHex: String): Flow<List<FeedPostEntity>> =
         activeDbFlow.flatMapLatest { it.feedPostDao().observeApprovedFriendsFeed(myPeerId, myNostrPubHex) }
@@ -91,7 +100,14 @@ class NexoRepository(
 
     suspend fun getOrCreateIdentity(): LocalIdentity = identityStore.getOrCreateIdentity()
 
-    suspend fun updateDisplayName(name: String) = identityStore.updateDisplayName(name)
+    suspend fun updateDisplayName(name: String) {
+        val cleaned = name.trim().take(28)
+        if (cleaned.isEmpty()) return
+        identityStore.updateDisplayName(cleaned)
+        val me = identityStore.getOrCreateIdentity()
+        feedDao.updateMyPostsAuthorName(me.peerId, me.nostrPublicKeyHex, cleaned)
+        postCommentDao.updateMyCommentsAuthorName(me.peerId, me.nostrPublicKeyHex, cleaned)
+    }
 
     suspend fun updateHandle(rawHandle: String): String = identityStore.updateHandle(rawHandle)
 
@@ -115,8 +131,11 @@ class NexoRepository(
 
     suspend fun setAutoDeleteHours(hours: Int) = identityStore.setAutoDeleteHours(hours)
 
-    suspend fun setActivityStatus(type: String, detail: String) =
-        identityStore.setActivityStatus(type, detail)
+    suspend fun setActivityStatus(type: String, detail: String, source: String = "") =
+        identityStore.setActivityStatus(type, detail, source)
+
+    suspend fun setLastSeenFeedTimestamp(timestampMillis: Long) =
+        identityStore.setLastSeenFeedTimestamp(timestampMillis)
 
     suspend fun setShareActivityStatus(enabled: Boolean) =
         identityStore.setShareActivityStatus(enabled)
@@ -204,6 +223,11 @@ class NexoRepository(
         if (bytes == null || bytes.isEmpty()) return
         val path = saveMediaBytes(bytes, "avatar_${peerId.take(8)}")
         peerDao.updatePeerAvatar(peerId, path)
+        val peer = peerDao.getPeerById(peerId)
+        val pubHex = peer?.nostrPubHex
+        if (peer != null && !pubHex.isNullOrBlank()) {
+            feedDao.updateNostrAuthorProfile(pubHex, peer.displayName, path)
+        }
     }
 
     suspend fun importNostrPrivateKey(
@@ -299,13 +323,36 @@ class NexoRepository(
         return updated
     }
 
+    suspend fun linkPeerNostrIdentity(
+        peerId: String,
+        nostrPubHex: String,
+        handle: String = ""
+    ) {
+        val normHex = nostrPubHex.trim().lowercase().takeIf { hex ->
+            hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }
+        } ?: ""
+        val normHandle = HandleCodec.normalizeHandle(handle)
+        if (normHex.isBlank() && normHandle.isBlank()) return
+        peerDao.linkPeerNostrIdentity(peerId, normHex, normHandle)
+        if (normHex.isNotBlank()) {
+            val dupId = "nostr_${normHex.take(16)}"
+            if (dupId != peerId) {
+                val dup = peerDao.getPeerById(dupId)
+                if (dup != null && !dup.isApproved && !dup.isBlocked) {
+                    peerDao.deletePeer(dupId)
+                }
+            }
+        }
+    }
+
     suspend fun addOrUpdateNostrContact(
         pubHex: String,
         displayName: String? = null,
         handle: String? = null,
         avatarBytes: ByteArray? = null,
         isApproved: Boolean = true,
-        isCustomNickname: Boolean = false
+        isCustomNickname: Boolean = false,
+        allowClearHandle: Boolean = false
     ): PeerEntity {
         val normalizedHex = pubHex.lowercase()
         val normHandle = handle?.let { HandleCodec.normalizeHandle(it) } ?: ""
@@ -323,15 +370,23 @@ class NexoRepository(
                 cleanIncoming != null -> cleanIncoming
                 else -> existingByHex.displayName
             }
+            val nextHandle = when {
+                normHandle.isNotBlank() -> normHandle
+                allowClearHandle && handle != null -> ""
+                else -> existingByHex.handle
+            }
+            val nextAvatar = savedAvatarPath ?: existingByHex.avatarPath
             val updated = existingByHex.copy(
                 displayName = nextDisplayName,
-                handle = normHandle.ifBlank { existingByHex.handle },
-                avatarPath = savedAvatarPath ?: existingByHex.avatarPath,
+                handle = nextHandle,
+                avatarPath = nextAvatar,
                 nostrPubHex = normalizedHex,
                 isApproved = existingByHex.isApproved || isApproved,
                 hasCustomNickname = existingByHex.hasCustomNickname || (isCustomNickname && cleanIncoming != null)
             )
             peerDao.upsertPeer(updated)
+            feedDao.updateNostrAuthorProfile(normalizedHex, nextDisplayName, nextAvatar)
+            postCommentDao.updateNostrAuthorName(normalizedHex, nextDisplayName)
             return updated
         }
 
@@ -519,18 +574,25 @@ class NexoRepository(
         }.getOrDefault(emptyList())
     }
 
-    fun extractGroupMemberPeerIds(group: PeerEntity): List<String> {
-        if (!group.isGroup || group.groupMembersJson.isBlank()) return emptyList()
-        return runCatching {
-            val obj = JSONObject(group.groupMembersJson)
-            val arr = obj.optJSONArray("peerIds") ?: JSONArray()
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val v = arr.optString(i).trim()
-                    if (v.isNotBlank()) add(v)
-                }
-            }
-        }.getOrDefault(emptyList())
+    fun extractGroupMemberPeerIds(group: PeerEntity): List<String> =
+        extractGroupMemberPeerIdsStatic(group)
+
+    suspend fun resolveGroupMemberPeers(group: PeerEntity): List<PeerEntity> {
+        if (!group.isGroup) return emptyList()
+        val byId = extractGroupMemberPeerIds(group).mapNotNull { peerDao.getPeerById(it) }
+        val byHex = extractGroupMemberHexes(group).mapNotNull { peerDao.getPeerByNostrPubHex(it) }
+        return (byId + byHex).distinctBy { it.peerId }
+    }
+
+    suspend fun resolveGroupMemberHexes(group: PeerEntity): List<String> {
+        if (!group.isGroup) return emptyList()
+        val directHexes = extractGroupMemberHexes(group)
+        val fromPeerIds = extractGroupMemberPeerIds(group)
+            .mapNotNull { peerDao.getPeerById(it)?.nostrPubHex?.trim()?.lowercase() }
+        return (directHexes + fromPeerIds)
+            .map { it.trim().lowercase() }
+            .filter { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+            .distinct()
     }
 
     suspend fun approvePeer(peerId: String) {
@@ -600,6 +662,21 @@ class NexoRepository(
         updatedAt: Long
     ) {
         peerDao.updatePeerLocation(peerId, lat, lon, label, updatedAt)
+    }
+
+    suspend fun pruneExpiredLocations(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        val cutoffMillis = nowMillis - LOCATION_TTL_MS
+        peerDao.clearExpiredPeerLocations(cutoffMillis)
+        val me = getOrCreateIdentity()
+        val hasMyCoords = me.myLatitude != null && me.myLongitude != null
+        val isMyLocationExpired = hasMyCoords &&
+            me.myLocationUpdatedAt > 0L &&
+            (nowMillis - me.myLocationUpdatedAt) >= LOCATION_TTL_MS
+        if (isMyLocationExpired) {
+            identityStore.updateMyLocation(null, null, "")
+            return true
+        }
+        return false
     }
 
     suspend fun updatePeerEndpoint(
@@ -1080,26 +1157,60 @@ class NexoRepository(
         val peer = peerDao.getPeerByNostrPubHex(senderPubHex.lowercase())
         val me = getOrCreateIdentity()
         val isMine = senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
-        if (!isMine && (peer == null || !peer.isApproved || peer.isBlocked)) {
+        if (!isMine && peer?.isBlocked == true) {
+            return false
+        }
+        val normGroupId = audiencePeerId?.trim()?.takeIf { it.startsWith("group_") }
+        val groupPeer = normGroupId?.let { peerDao.getPeerById(it) }
+        val isAllowedGroupMember = if (groupPeer != null && groupPeer.isGroup && groupPeer.isApproved && !groupPeer.isBlocked) {
+            val memberHexes = resolveGroupMemberHexes(groupPeer)
+            val memberPeerIds = extractGroupMemberPeerIds(groupPeer)
+            senderPubHex.lowercase() in memberHexes || (peer != null && peer.peerId in memberPeerIds)
+        } else {
+            false
+        }
+        if (!isMine && (peer == null || !peer.isApproved) && !isAllowedGroupMember) {
             return false
         }
         val existing = feedDao.getPostById(postId)
         if (existing != null) return false
 
         val savedPath = imageBytes?.let { saveMediaBytes(it, "post_srv") }
-        val finalAuthorName = if (isMine) me.displayName else authorName.ifBlank { peer!!.displayName }
+        val resolvedAuthorId = if (isMine) me.peerId else (peer?.peerId ?: "nostr_${senderPubHex.lowercase().take(16)}")
+        val candidateEditSenders = buildSet {
+            add(senderPubHex.trim().lowercase())
+            add(resolvedAuthorId.trim().lowercase())
+            peer?.peerId?.trim()?.lowercase()?.let { add(it) }
+            if (isMine) {
+                add(me.peerId.trim().lowercase())
+                me.nostrPublicKeyHex.trim().lowercase().takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+        }
+        val pendingEditedCaption = consumePendingPostEdit(
+            postId = postId,
+            candidateSenderKeys = candidateEditSenders,
+            hasImage = savedPath != null
+        )
+        val effectiveCaption = pendingEditedCaption ?: caption
+        val isPreEdited = pendingEditedCaption != null
+        val finalAuthorName = when {
+            isMine -> me.displayName
+            peer?.hasCustomNickname == true -> peer.displayName
+            else -> authorName.ifBlank { peer?.displayName ?: (NostrCrypto.hexToNpub(senderPubHex).take(14) + "…") }
+        }
         val rowId = feedDao.insertPost(
             FeedPostEntity(
                 id = postId,
-                authorId = if (isMine) me.peerId else peer!!.peerId,
+                authorId = resolvedAuthorId,
                 authorName = finalAuthorName,
-                caption = caption,
+                caption = effectiveCaption,
                 imagePath = savedPath,
                 filterName = filterName,
                 timestamp = timestampMillis,
                 sourceType = PostSourceType.NOSTR,
                 serverUrl = serverUrl,
                 remoteId = postId,
+                isEdited = isPreEdited,
                 authorNostrPubHex = senderPubHex.lowercase(),
                 audiencePeerId = audiencePeerId,
                 audienceLabel = audienceLabel
@@ -1211,19 +1322,35 @@ class NexoRepository(
             }
         }
 
-        val innerJson = buildPostPayloadJson(post, imageBytes)
         val peers = if (distinctTargets.isEmpty()) {
-            peerDao.getAllP2pPeersForPhotosOnce()
-        } else {
-            distinctTargets.filter {
+            peerDao.getAllPeersOnce().filter {
                 !it.isGroup &&
-                    it.protocol == PeerProtocol.P2P &&
+                    it.peerId != me.peerId &&
                     it.isApproved &&
                     !it.isBlocked &&
-                    it.publicKeyBase64.isNotBlank()
+                    it.publicKeyBase64.isNotBlank() &&
+                    (imageBytes == null || it.allowPhotos)
             }
+        } else {
+            distinctTargets
+                .flatMap { target ->
+                    when {
+                        target.isBlocked || !target.isApproved -> emptyList()
+                        target.isGroup -> resolveGroupMemberPeers(target)
+                        else -> listOf(target)
+                    }
+                }
+                .distinctBy { it.peerId }
+                .filter {
+                    !it.isGroup &&
+                        it.peerId != me.peerId &&
+                        it.isApproved &&
+                        !it.isBlocked &&
+                        it.publicKeyBase64.isNotBlank()
+                }
         }
         val packets = peers.map { peer ->
+            val innerJson = buildPostPayloadJson(post, imageBytes, forPeer = peer)
             val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
             val packetId = "$postId:${peer.peerId}"
             val encrypted = CryptoManager.encrypt(
@@ -1251,7 +1378,7 @@ class NexoRepository(
             val f = File(path)
             if (f.exists()) f.readBytes() else null
         }
-        val innerJson = buildPostPayloadJson(post, imageBytes)
+        val innerJson = buildPostPayloadJson(post, imageBytes, forPeer = peer)
         val sharedKey = CryptoManager.deriveSharedKey(me.privateKeyBase64, peer.publicKeyBase64)
         val packetId = "${post.id}:${peer.peerId}"
         val encrypted = CryptoManager.encrypt(
@@ -1271,17 +1398,37 @@ class NexoRepository(
         )
     }
 
-    private fun buildPostPayloadJson(post: FeedPostEntity, imageBytes: ByteArray?): String {
+    internal fun buildPostPayloadJson(
+        post: FeedPostEntity,
+        imageBytes: ByteArray?,
+        forPeer: PeerEntity? = null
+    ): String {
         return JSONObject().apply {
             put("id", post.id)
             put("authorName", post.authorName)
             put("caption", post.caption)
             put("filterName", post.filterName ?: "")
             put("timestamp", post.timestamp)
-            if (!post.audiencePeerId.isNullOrBlank()) {
+            val rawAudienceId = post.audiencePeerId?.trim().orEmpty()
+            if (rawAudienceId.isNotBlank()) {
                 put("exclusive", true)
-                if (post.audienceLabel.isNotBlank()) {
-                    put("audienceLabel", post.audienceLabel)
+                val audienceIds = rawAudienceId.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                val isSingleGroup = audienceIds.size == 1 && audienceIds.first().startsWith("group_")
+                if (forPeer == null || isSingleGroup) {
+                    val audienceType = when {
+                        isSingleGroup -> "group"
+                        audienceIds.size > 1 -> "multi"
+                        else -> "peer"
+                    }
+                    put("audienceType", audienceType)
+                    put("audienceId", rawAudienceId)
+                    if (post.audienceLabel.isNotBlank()) {
+                        put("audienceLabel", post.audienceLabel)
+                    }
+                } else {
+                    // Never leak co-recipient names or IDs to individual recipients
+                    put("audienceType", "peer")
+                    put("audienceLabel", "Privé")
                 }
             }
             if (post.isEdited) {
@@ -1328,11 +1475,18 @@ class NexoRepository(
                         "edit_post" -> {
                             val targetId = json.optString("targetId", "")
                             val newCaption = json.optString("newCaption", "")
+                            val editTs = json.optLong("ts", System.currentTimeMillis())
                             if (targetId.isNotBlank()) {
-                                val existing = feedDao.getPostById(targetId)
-                                if (existing != null && existing.authorId == senderId) {
-                                    editFeedPost(targetId, newCaption)
+                                val senderKeys = buildSet {
+                                    add(senderId.trim().lowercase())
+                                    peer.nostrPubHex?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { add(it) }
                                 }
+                                applyOrQueueRemotePostEdit(
+                                    postId = targetId,
+                                    senderKeys = senderKeys,
+                                    newCaption = newCaption,
+                                    editTsMillis = editTs
+                                )
                             }
                             return true
                         }
@@ -1370,16 +1524,10 @@ class NexoRepository(
                         "presence" -> {
                             val actType = json.optString("activityType", "")
                             val ts = json.optLong("ts", System.currentTimeMillis())
-                            val isPlayingMedia = fr.galaxie.quarrel.data.local.ActivityType.isMediaActivity(actType)
-                            val reportedOnline = json.optBoolean("online", actType.isNotBlank())
-                            val reportedStatus = json.optString("status", "")
+                            val reportedOnline = json.optBoolean("online", false)
                             val fresh = (System.currentTimeMillis() - ts) < 180_000L
-                            val effectiveOnline = (reportedOnline || isPlayingMedia) && fresh
-                            val effectiveStatus = if (!effectiveOnline) {
-                                "offline"
-                            } else {
-                                reportedStatus.takeIf { it in setOf("online", "idle", "dnd", "offline") } ?: "online"
-                            }
+                            val effectiveOnline = reportedOnline && fresh
+                            val effectiveStatus = if (effectiveOnline) "online" else "offline"
                             updatePeerPresence(
                                 peerId = senderId,
                                 isOnline = effectiveOnline,
@@ -1391,14 +1539,63 @@ class NexoRepository(
                             )
                             return true
                         }
+                        "profile" -> {
+                            val newName = json.optString("name", "").trim().take(28)
+                            val hasHandleKey = json.has("handle")
+                            val newHandle = if (hasHandleKey) HandleCodec.normalizeHandle(json.optString("handle", "")) else peer.handle
+                            val nextDisplayName = if (!peer.hasCustomNickname && newName.isNotBlank()) newName else peer.displayName
+                            peerDao.upsertPeer(
+                                peer.copy(
+                                    displayName = nextDisplayName,
+                                    handle = newHandle
+                                )
+                            )
+                            val pubHex = peer.nostrPubHex
+                            if (!pubHex.isNullOrBlank()) {
+                                feedDao.updateNostrAuthorProfile(pubHex, nextDisplayName, peer.avatarPath)
+                                postCommentDao.updateNostrAuthorName(pubHex, nextDisplayName)
+                            }
+                            return true
+                        }
+                        "comment_post" -> {
+                            val commentId = json.optString("id", "")
+                            val postId = json.optString("postId", "")
+                            val text = json.optString("text", "")
+                            val ts = json.optLong("ts", System.currentTimeMillis())
+                            if (commentId.isNotBlank() && postId.isNotBlank() && text.isNotBlank()) {
+                                saveIncomingFeedComment(
+                                    commentId = commentId,
+                                    postId = postId,
+                                    senderId = senderId,
+                                    senderName = peer.displayName,
+                                    senderPubHex = peer.nostrPubHex,
+                                    text = text,
+                                    timestamp = ts
+                                )
+                            }
+                            return true
+                        }
+                        "delete_comment_post" -> {
+                            val commentId = json.optString("commentId", "")
+                            if (commentId.isNotBlank()) {
+                                val actorKeys = buildSet {
+                                    add(senderId.trim().lowercase())
+                                    peer.nostrPubHex?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                }
+                                deleteFeedCommentIfAuthorized(commentId, actorKeys)
+                            }
+                            return true
+                        }
                         "location" -> {
-                            val hasCoords = json.has("lat") && json.has("lon") && !json.isNull("lat")
+                            val ts = json.optLong("ts", System.currentTimeMillis())
+                            val fresh = (System.currentTimeMillis() - ts) < LOCATION_TTL_MS
+                            val hasCoords = fresh && json.has("lat") && json.has("lon") && !json.isNull("lat")
                             updatePeerLocation(
                                 peerId = senderId,
                                 lat = if (hasCoords) json.optDouble("lat") else null,
                                 lon = if (hasCoords) json.optDouble("lon") else null,
-                                label = json.optString("label", ""),
-                                updatedAt = json.optLong("ts", System.currentTimeMillis())
+                                label = if (hasCoords) json.optString("label", "") else "",
+                                updatedAt = if (hasCoords) ts else 0L
                             )
                             return true
                         }
@@ -1476,6 +1673,27 @@ class NexoRepository(
                     val timestamp = json.optLong("timestamp", System.currentTimeMillis())
                     val isEdited = json.optBoolean("isEdited", false)
                     val isExclusive = json.optBoolean("exclusive", false)
+                    val audienceType = json.optString("audienceType", "")
+                    val audienceId = json.optString("audienceId", "")
+                    val rawAudienceLabel = json.optString("audienceLabel", "")
+                        .removePrefix("Uniquement : groupe ")
+                        .removePrefix("Uniquement : ")
+                        .trim()
+                    val resolvedAudiencePeerId = when {
+                        audienceType == "group" && audienceId.isNotBlank() ->
+                            if (audienceId.startsWith("group_")) audienceId else "group_$audienceId"
+                        isExclusive -> senderId
+                        else -> null
+                    }
+                    val resolvedGroupPeer = if (resolvedAudiencePeerId != null && resolvedAudiencePeerId.startsWith("group_")) {
+                        peerDao.getPeerById(resolvedAudiencePeerId)
+                    } else null
+                    val resolvedAudienceLabel = when {
+                        audienceType == "group" -> resolvedGroupPeer?.displayName
+                            ?: rawAudienceLabel.ifBlank { "Groupe" }
+                        isExclusive -> "Privé"
+                        else -> ""
+                    }
                     val likedByArr = json.optJSONArray("likedBy")
                     val likedByList = buildList {
                         if (likedByArr != null) {
@@ -1490,22 +1708,33 @@ class NexoRepository(
                     val savedPath = if (imgBase64.isNotBlank()) {
                         saveMediaBytes(Base64.decode(imgBase64, Base64.DEFAULT), "post")
                     } else null
+                    val candidateEditSenders = buildSet {
+                        add(senderId.trim().lowercase())
+                        peer.nostrPubHex?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }
+                    val pendingEditedCaption = consumePendingPostEdit(
+                        postId = postId,
+                        candidateSenderKeys = candidateEditSenders,
+                        hasImage = savedPath != null
+                    )
+                    val effectiveCaption = pendingEditedCaption ?: caption
+                    val effectiveEdited = isEdited || pendingEditedCaption != null
 
                     val rowId = feedDao.insertPost(
                         FeedPostEntity(
                             id = postId,
                             authorId = senderId,
                             authorName = authorName,
-                            caption = caption,
+                            caption = effectiveCaption,
                             imagePath = savedPath,
                             filterName = filterName,
                             timestamp = timestamp,
                             likesCount = likedByList.size,
                             isLikedByMe = myActorKey in likedByList,
                             sourceType = PostSourceType.P2P,
-                            isEdited = isEdited,
-                            audiencePeerId = if (isExclusive) senderId else null,
-                            audienceLabel = if (isExclusive) peer.displayName else "",
+                            isEdited = effectiveEdited,
+                            audiencePeerId = resolvedAudiencePeerId,
+                            audienceLabel = resolvedAudienceLabel,
                             likedByJson = JSONArray(likedByList).toString()
                         )
                     )
@@ -1518,6 +1747,14 @@ class NexoRepository(
                                 timestampMillis = timestamp,
                                 isPhoto = true
                             )
+                            if (!resolvedAudiencePeerId.isNullOrBlank() && resolvedAudiencePeerId.startsWith("group_")) {
+                                updateStreakForActivity(
+                                    peerId = resolvedAudiencePeerId,
+                                    isFromMe = false,
+                                    timestampMillis = timestamp,
+                                    isPhoto = true
+                                )
+                            }
                         } else {
                             identityStore.recordScoreEvent(messagesReceivedDelta = 1)
                         }
@@ -1565,6 +1802,10 @@ class NexoRepository(
         }
     }
 
+    suspend fun saveOutboxPacket(packet: OutboxPacketEntity) {
+        outboxDao.insertPacket(packet)
+    }
+
     suspend fun getPendingPacketsForPeer(peerId: String): List<OutboxPacketEntity> =
         outboxDao.getPendingPacketsForPeer(peerId)
 
@@ -1575,6 +1816,7 @@ class NexoRepository(
     ): List<OutboxPacketEntity> {
         if (!peer.allowPhotos || peer.isGroup || peer.isBlocked) return emptyList()
         val me = getOrCreateIdentity()
+        val allPeersById = peerDao.getAllPeersOnce().associateBy { it.peerId }
         val myPosts = if (sinceTimestamp <= 0L) {
             feedDao.getAllMyPosts(me.peerId)
         } else {
@@ -1582,9 +1824,12 @@ class NexoRepository(
         }
         return myPosts
             .filter { post ->
-                post.id !in knownPostIds && (
-                    post.audiencePeerId.isNullOrBlank() ||
-                        post.audiencePeerId.split(",").any { it.trim() == peer.peerId }
+                post.id !in knownPostIds &&
+                    isPostAudienceMatchForPeer(
+                        audiencePeerId = post.audiencePeerId,
+                        targetPeerId = peer.peerId,
+                        targetNostrPubHex = peer.nostrPubHex,
+                        groupsById = allPeersById
                     )
             }
             .map { encryptPostForPeer(it, peer) }
@@ -1672,7 +1917,139 @@ class NexoRepository(
         return existing.copy(caption = cleaned, isEdited = true)
     }
 
+    suspend fun applyOrQueueRemotePostEdit(
+        postId: String,
+        senderKeys: Set<String>,
+        newCaption: String,
+        editTsMillis: Long
+    ): Boolean {
+        val normalizedSenders = senderKeys.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        if (postId.isBlank() || normalizedSenders.isEmpty()) return false
+        val existing = feedDao.getPostById(postId)
+        if (existing != null) {
+            val authorMatches = existing.authorId.trim().lowercase() in normalizedSenders ||
+                (existing.authorNostrPubHex?.trim()?.lowercase()?.let { it in normalizedSenders } == true)
+            if (!authorMatches) return false
+            editFeedPost(postId, newCaption)
+            synchronized(pendingPostEditsLock) {
+                pendingPostEditsPrefs.edit().remove("${identityStore.currentDbName}:$postId").apply()
+            }
+            return true
+        }
+        val cleaned = newCaption.trim()
+        val prefKey = "${identityStore.currentDbName}:$postId"
+        synchronized(pendingPostEditsLock) {
+            val currentRaw = pendingPostEditsPrefs.getString(prefKey, null)
+            val currentTs = currentRaw?.let { runCatching { JSONObject(it).optLong("ts", 0L) }.getOrNull() } ?: 0L
+            if (editTsMillis >= currentTs) {
+                val payload = JSONObject().apply {
+                    put("caption", cleaned)
+                    put("ts", editTsMillis)
+                    put("senders", JSONArray(normalizedSenders.toList()))
+                }.toString()
+                pendingPostEditsPrefs.edit().putString(prefKey, payload).apply()
+            }
+        }
+        return true
+    }
+
+    private fun consumePendingPostEdit(
+        postId: String,
+        candidateSenderKeys: Set<String>,
+        hasImage: Boolean
+    ): String? {
+        if (postId.isBlank()) return null
+        val normalizedCandidates = candidateSenderKeys.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        val prefKey = "${identityStore.currentDbName}:$postId"
+        val raw = synchronized(pendingPostEditsLock) {
+            val v = pendingPostEditsPrefs.getString(prefKey, null) ?: return null
+            pendingPostEditsPrefs.edit().remove(prefKey).apply()
+            v
+        }
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val sendersArr = json.optJSONArray("senders") ?: return null
+        var authorized = false
+        for (i in 0 until sendersArr.length()) {
+            val s = sendersArr.optString(i).trim().lowercase()
+            if (s.isNotBlank() && s in normalizedCandidates) {
+                authorized = true
+                break
+            }
+        }
+        if (!authorized) return null
+        val caption = json.optString("caption", "").trim()
+        return if (caption.isNotEmpty() || hasImage) caption else null
+    }
+
+    suspend fun addLocalFeedComment(postId: String, rawText: String): Pair<FeedPostEntity, PostCommentEntity>? {
+        val post = feedDao.getPostById(postId) ?: return null
+        val cleaned = rawText.trim().take(280)
+        if (cleaned.isEmpty()) return null
+        val me = getOrCreateIdentity()
+        val comment = PostCommentEntity(
+            id = UUID.randomUUID().toString(),
+            postId = postId,
+            authorId = me.peerId,
+            authorName = me.displayName,
+            authorNostrPubHex = me.nostrPublicKeyHex.ifBlank { null },
+            text = cleaned,
+            timestamp = System.currentTimeMillis()
+        )
+        postCommentDao.insertComment(comment)
+        return post to comment
+    }
+
+    suspend fun saveIncomingFeedComment(
+        commentId: String,
+        postId: String,
+        senderId: String,
+        senderName: String,
+        senderPubHex: String?,
+        text: String,
+        timestamp: Long
+    ): Boolean {
+        val cleaned = text.trim().take(280)
+        if (commentId.isBlank() || postId.isBlank() || cleaned.isEmpty()) return false
+        val post = feedDao.getPostById(postId) ?: return false
+        val me = getOrCreateIdentity()
+        val isFromMe = senderId == me.peerId ||
+            (!senderPubHex.isNullOrBlank() && senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true))
+        val comment = PostCommentEntity(
+            id = commentId,
+            postId = postId,
+            authorId = if (isFromMe) me.peerId else senderId,
+            authorName = if (isFromMe) me.displayName else senderName.ifBlank { "Ami" },
+            authorNostrPubHex = senderPubHex?.trim()?.lowercase()?.takeIf { it.isNotBlank() },
+            text = cleaned,
+            timestamp = timestamp
+        )
+        val rowId = postCommentDao.insertComment(comment)
+        return rowId != -1L && post.id == postId
+    }
+
+    suspend fun deleteFeedCommentIfAuthorized(commentId: String, actorKeys: Set<String>): Boolean {
+        val comment = postCommentDao.getCommentById(commentId) ?: return false
+        val post = feedDao.getPostById(comment.postId)
+        val normalizedActors = actorKeys.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        val isCommentAuthor = comment.authorId.trim().lowercase() in normalizedActors ||
+            (comment.authorNostrPubHex?.trim()?.lowercase()?.let { it in normalizedActors } == true)
+        val isPostAuthor = post != null && (
+            post.authorId.trim().lowercase() in normalizedActors ||
+                (post.authorNostrPubHex?.trim()?.lowercase()?.let { it in normalizedActors } == true)
+            )
+        if (!isCommentAuthor && !isPostAuthor) return false
+        postCommentDao.deleteCommentById(commentId)
+        return true
+    }
+
+    suspend fun getCommentById(commentId: String): PostCommentEntity? =
+        postCommentDao.getCommentById(commentId)
+
     suspend fun deletePost(postId: String) {
+        synchronized(pendingPostEditsLock) {
+            pendingPostEditsPrefs.edit().remove("${identityStore.currentDbName}:$postId").apply()
+        }
+        postCommentDao.deleteCommentsForPost(postId)
         feedDao.deletePostById(postId)
     }
 
@@ -2002,11 +2379,83 @@ class NexoRepository(
     }
 
     companion object {
+        const val LOCATION_TTL_MS: Long = 24L * 60L * 60L * 1000L
+
         fun epochDayLocal(timestampMillis: Long): Long {
             val cal = Calendar.getInstance().apply { timeInMillis = timestampMillis }
             val year = cal.get(Calendar.YEAR)
             val dayOfYear = cal.get(Calendar.DAY_OF_YEAR)
             return (year.toLong() * 366L) + dayOfYear.toLong()
+        }
+
+        private fun extractJsonStringArrayField(json: String, key: String): List<String> {
+            val keyIdx = json.indexOf("\"$key\"")
+            if (keyIdx < 0) return emptyList()
+            val openIdx = json.indexOf('[', keyIdx)
+            val closeIdx = json.indexOf(']', openIdx.coerceAtLeast(0))
+            if (openIdx < 0 || closeIdx <= openIdx) return emptyList()
+            return json.substring(openIdx + 1, closeIdx)
+                .split(",")
+                .mapNotNull { token ->
+                    val trimmed = token.trim()
+                    if (trimmed.length >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                        trimmed.substring(1, trimmed.length - 1).trim().takeIf { it.isNotBlank() }
+                    } else null
+                }
+        }
+
+        fun extractGroupMemberPeerIdsStatic(group: PeerEntity): List<String> {
+            if (!group.isGroup || group.groupMembersJson.isBlank()) return emptyList()
+            return runCatching {
+                val obj = JSONObject(group.groupMembersJson)
+                val arr = obj.optJSONArray("peerIds") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val v = arr.optString(i).trim()
+                        if (v.isNotBlank()) add(v)
+                    }
+                }
+            }.getOrElse { extractJsonStringArrayField(group.groupMembersJson, "peerIds") }
+        }
+
+        fun extractGroupMemberHexesStatic(group: PeerEntity): List<String> {
+            if (!group.isGroup || group.groupMembersJson.isBlank()) return emptyList()
+            return runCatching {
+                val obj = JSONObject(group.groupMembersJson)
+                val arr = obj.optJSONArray("hexes") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val v = arr.optString(i).trim().lowercase()
+                        if (v.isNotBlank()) add(v)
+                    }
+                }
+            }.getOrElse {
+                extractJsonStringArrayField(group.groupMembersJson, "hexes")
+                    .map { it.lowercase() }
+            }
+        }
+
+        fun isPostAudienceMatchForPeer(
+            audiencePeerId: String?,
+            targetPeerId: String,
+            targetNostrPubHex: String?,
+            groupsById: Map<String, PeerEntity>
+        ): Boolean {
+            if (audiencePeerId.isNullOrBlank()) return true
+            val tokens = audiencePeerId.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            if (tokens.isEmpty()) return true
+            if (targetPeerId in tokens) return true
+            val cleanHex = targetNostrPubHex?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            if (cleanHex != null && tokens.any { it.equals(cleanHex, ignoreCase = true) }) return true
+            return tokens.any { token ->
+                val group = groupsById[token]
+                if (group != null && group.isGroup && group.isApproved && !group.isBlocked) {
+                    targetPeerId in extractGroupMemberPeerIdsStatic(group) ||
+                        (cleanHex != null && cleanHex in extractGroupMemberHexesStatic(group))
+                } else {
+                    false
+                }
+            }
         }
     }
 }

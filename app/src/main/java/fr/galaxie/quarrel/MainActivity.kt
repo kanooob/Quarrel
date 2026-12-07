@@ -2,8 +2,10 @@ package fr.galaxie.quarrel
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -69,9 +71,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import fr.galaxie.quarrel.calls.CallPhase
 import fr.galaxie.quarrel.notifications.NexoNotificationHelper
 import fr.galaxie.quarrel.ui.NexoViewModel
 import fr.galaxie.quarrel.ui.screens.AppLockScreen
+import fr.galaxie.quarrel.ui.screens.CallScreen
 import fr.galaxie.quarrel.ui.screens.CameraScreen
 import fr.galaxie.quarrel.ui.screens.ChatDetailScreen
 import fr.galaxie.quarrel.ui.screens.ChatListScreen
@@ -113,6 +117,7 @@ class MainActivity : FragmentActivity() {
     private val viewModel: NexoViewModel by viewModels()
     private val pendingOpenPeerId = mutableStateOf<String?>(null)
     private val pendingOpenTab = mutableStateOf<String?>(null)
+    private val pendingCallAction = mutableStateOf<Pair<String, String>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -124,9 +129,13 @@ class MainActivity : FragmentActivity() {
                     viewModel = viewModel,
                     pendingOpenPeerId = pendingOpenPeerId.value,
                     pendingOpenTab = pendingOpenTab.value,
+                    pendingCallAction = pendingCallAction.value,
                     onConsumedDeepLink = {
                         pendingOpenPeerId.value = null
                         pendingOpenTab.value = null
+                    },
+                    onConsumedCallAction = {
+                        pendingCallAction.value = null
                     }
                 )
             }
@@ -139,11 +148,17 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        intent?.getStringExtra(NexoNotificationHelper.EXTRA_OPEN_PEER_ID)?.takeIf { it.isNotBlank() }?.let { peerId ->
-            pendingOpenPeerId.value = peerId
-        }
-        intent?.getStringExtra(NexoNotificationHelper.EXTRA_OPEN_TAB)?.takeIf { it.isNotBlank() }?.let { tab ->
-            pendingOpenTab.value = tab
+        val callId = intent?.getStringExtra(NexoNotificationHelper.EXTRA_CALL_ID)?.takeIf { it.isNotBlank() }
+        val callAction = intent?.getStringExtra(NexoNotificationHelper.EXTRA_CALL_ACTION)?.takeIf { it.isNotBlank() }
+        if (callId != null && callAction != null) {
+            pendingCallAction.value = callId to callAction
+        } else {
+            intent?.getStringExtra(NexoNotificationHelper.EXTRA_OPEN_PEER_ID)?.takeIf { it.isNotBlank() }?.let { peerId ->
+                pendingOpenPeerId.value = peerId
+            }
+            intent?.getStringExtra(NexoNotificationHelper.EXTRA_OPEN_TAB)?.takeIf { it.isNotBlank() }?.let { tab ->
+                pendingOpenTab.value = tab
+            }
         }
 
         val dataUri = intent?.data ?: return
@@ -168,7 +183,9 @@ fun NexoAppRoot(
     viewModel: NexoViewModel,
     pendingOpenPeerId: String? = null,
     pendingOpenTab: String? = null,
-    onConsumedDeepLink: () -> Unit = {}
+    pendingCallAction: Pair<String, String>? = null,
+    onConsumedDeepLink: () -> Unit = {},
+    onConsumedCallAction: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -307,6 +324,7 @@ fun NexoAppRoot(
     val pendingServerPeers by viewModel.pendingServerPeers.collectAsStateWithLifecycle()
     val servers by viewModel.servers.collectAsStateWithLifecycle()
     val feedPosts by viewModel.feedPosts.collectAsStateWithLifecycle()
+    val feedComments by viewModel.feedComments.collectAsStateWithLifecycle()
     val allMessages by viewModel.allMessages.collectAsStateWithLifecycle()
     val p2pStatus by viewModel.p2pStatus.collectAsStateWithLifecycle()
     val federationSyncState by viewModel.federationSyncState.collectAsStateWithLifecycle()
@@ -315,6 +333,50 @@ fun NexoAppRoot(
     val pendingOutboxCount by viewModel.pendingOutboxCount.collectAsStateWithLifecycle()
     val handleSearchState by viewModel.handleSearchState.collectAsStateWithLifecycle()
     val pendingChatReply by viewModel.pendingChatReply.collectAsStateWithLifecycle()
+    val callState by viewModel.callState.collectAsStateWithLifecycle()
+
+    var pendingCallAcceptId by remember { mutableStateOf<String?>(null) }
+    val callAcceptMicLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val callId = pendingCallAcceptId
+        pendingCallAcceptId = null
+        if (granted && callId != null) {
+            viewModel.acceptCall(callId)
+        } else if (!granted) {
+            viewModel.showFeedback("Permission micro requise pour répondre à l'appel.")
+            if (callId != null) {
+                viewModel.rejectCall(callId)
+            }
+        }
+    }
+
+    LaunchedEffect(callState.noticeMessage) {
+        val msg = callState.noticeMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.clearCallNotice()
+    }
+
+    LaunchedEffect(pendingCallAction) {
+        val (callId, action) = pendingCallAction ?: return@LaunchedEffect
+        when (action) {
+            "accept" -> {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    viewModel.acceptCall(callId)
+                } else {
+                    pendingCallAcceptId = callId
+                    callAcceptMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+            "reject" -> viewModel.rejectCall(callId)
+            "open" -> Unit
+        }
+        onConsumedCallAction()
+    }
 
     var showQrConnectSheet by remember { mutableStateOf(false) }
     var cameraTargetPeerId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -545,6 +607,7 @@ fun NexoAppRoot(
                                         pendingServerPeers = pendingServerPeers,
                                         servers = servers,
                                         posts = feedPosts,
+                                        commentsByPost = feedComments,
                                         p2pStatus = p2pStatus,
                                         federationSyncState = federationSyncState,
                                         pendingOutboxCount = pendingOutboxCount,
@@ -557,8 +620,19 @@ fun NexoAppRoot(
                                             cameraTargetPeerId = null
                                             selectMainTab(NexoRoutes.CAMERA)
                                         },
-                                        onPublishTextPost = { text -> viewModel.publishTextPost(text) },
+                                        onPublishTextPost = { text, targetAudiencePeerIds ->
+                                            viewModel.publishTextPost(text, targetAudiencePeerIds)
+                                        },
+                                        onPublishGalleryPhotoPost = { jpegBytes, caption, targetAudiencePeerIds ->
+                                            viewModel.publishGalleryPhotoPost(jpegBytes, caption, targetAudiencePeerIds)
+                                        },
                                         onToggleLike = { viewModel.toggleLike(it) },
+                                        onAddComment = { postId, text ->
+                                            viewModel.addCommentToPost(postId, text)
+                                        },
+                                        onDeleteComment = { postId, commentId ->
+                                            viewModel.deleteCommentFromPost(postId, commentId)
+                                        },
                                         onEditPost = { postId, newCaption -> viewModel.editPost(postId, newCaption) },
                                         onDeletePost = { viewModel.deletePost(it) },
                                         onReplyToPost = { post, peer ->
@@ -572,11 +646,16 @@ fun NexoAppRoot(
                                         onOpenChat = { targetPeerId ->
                                             navController.navigate(NexoRoutes.chatDetail(targetPeerId))
                                         },
+                                        onStartCall = { peer ->
+                                            viewModel.startCall(peer)
+                                        },
                                         onBlockPeer = { viewModel.blockPeer(it) },
                                         onAcceptPendingRequest = { viewModel.acceptPendingRequest(it) },
                                         onDismissPendingRequest = { viewModel.dismissPendingRequest(it) },
                                         onApproveServerPeer = { viewModel.approveServerPeer(it) },
-                                        onRejectServerPeer = { viewModel.removePeer(it) }
+                                        onRejectServerPeer = { viewModel.removePeer(it) },
+                                        onMarkFeedSeen = { ts -> viewModel.markFeedSeenUpTo(ts) },
+                                        onShowFeedback = { msg -> viewModel.showFeedback(msg) }
                                     )
 
                                     NexoRoutes.CAMERA -> CameraScreen(
@@ -791,6 +870,7 @@ fun NexoAppRoot(
                                     cameraTargetPeerId = peerId
                                     selectMainTab(NexoRoutes.CAMERA)
                                 },
+                                onStartCall = { viewModel.startCallByPeerId(peerId) },
                                 onShowFeedback = { viewModel.showFeedback(it) },
                                 onClearUnread = { viewModel.clearUnread(peerId) }
                             )
@@ -841,6 +921,7 @@ fun NexoAppRoot(
                                         cameraTargetPeerId = peerId
                                         selectMainTab(NexoRoutes.CAMERA)
                                     },
+                                    onStartCall = { viewModel.startCall(targetPeer!!) },
                                     onShowFeedback = { viewModel.showFeedback(it) },
                                     onBack = { navController.popBackStack() }
                                 )
@@ -856,6 +937,18 @@ fun NexoAppRoot(
                     }
                 }
             }
+        }
+
+        if (callState.phase != CallPhase.IDLE) {
+            CallScreen(
+                callState = callState,
+                onAccept = { viewModel.acceptCall(callState.callId) },
+                onReject = { viewModel.rejectCall(callState.callId) },
+                onHangup = { viewModel.hangupCall() },
+                onToggleMute = { viewModel.toggleCallMute() },
+                onToggleSpeaker = { viewModel.toggleCallSpeaker() },
+                onShowFeedback = { viewModel.showFeedback(it) }
+            )
         }
     }
 

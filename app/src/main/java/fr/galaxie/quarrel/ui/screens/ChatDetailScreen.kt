@@ -1,13 +1,16 @@
 package fr.galaxie.quarrel.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -44,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -117,6 +121,7 @@ import fr.galaxie.quarrel.ui.components.formatRelativeTime
 import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
 import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
+import fr.galaxie.quarrel.ui.theme.DiscordGreen
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapYellow
 import fr.galaxie.quarrel.ui.theme.SnapYellowInk
@@ -148,6 +153,7 @@ fun ChatDetailScreen(
     onSyncNow: () -> Unit,
     onOpenPeerProfile: () -> Unit,
     onOpenCameraForPeer: (() -> Unit)? = null,
+    onStartCall: (() -> Unit)? = null,
     onShowFeedback: (String) -> Unit,
     onClearUnread: () -> Unit
 ) {
@@ -177,6 +183,16 @@ fun ChatDetailScreen(
     val todayDay = remember { NexoRepository.epochDayLocal(System.currentTimeMillis()) }
     val activeStreak = peer?.let { effectiveStreakCount(it, todayDay) } ?: 0
     val expiringStreak = peer?.let { isStreakExpiringSoon(it, todayDay) } ?: false
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onStartCall?.invoke()
+        } else {
+            onShowFeedback("Permission micro requise pour passer un appel audio.")
+        }
+    }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -312,7 +328,7 @@ fun ChatDetailScreen(
                                 peerId = peer.peerId,
                                 size = 40.dp,
                                 isOnline = if (peer.isGroup) null else peer.isOnline,
-                                presenceStatus = if (peer.isGroup) null else peer.presenceStatus.ifBlank { if (peer.isOnline) "online" else "offline" },
+                                presenceStatus = if (peer.isGroup) null else if (peer.isOnline) "online" else "offline",
                                 avatarPath = peer.avatarPath,
                                 isGroup = peer.isGroup,
                                 onClick = onOpenPeerProfile
@@ -375,25 +391,58 @@ fun ChatDetailScreen(
                             }
                         }
                     }
-                    if (onOpenCameraForPeer != null && peer?.isApproved == true) {
-                        IconButton(
-                            onClick = onOpenCameraForPeer,
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (onStartCall != null && peer != null && !peer.isGroup && peer.isApproved && !peer.isBlocked) {
+                            IconButton(
+                                onClick = {
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) {
+                                        onStartCall()
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                },
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(DiscordGreen.copy(alpha = 0.16f))
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("chat_header_call_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Call,
+                                    contentDescription = "Appeler ${peer.displayName}",
+                                    tint = DiscordGreen,
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                .minimumInteractiveComponentSize()
-                                .testTag("chat_header_camera_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.CameraAlt,
-                                contentDescription = "Envoyer une photo",
-                                tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            }
+                        }
+                        if (onOpenCameraForPeer != null && peer?.isApproved == true) {
+                            IconButton(
+                                onClick = onOpenCameraForPeer,
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                                    )
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("chat_header_camera_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CameraAlt,
+                                    contentDescription = "Envoyer une photo",
+                                    tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }

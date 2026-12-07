@@ -219,21 +219,14 @@ fun PeerAvatar(
                 )
             }
         } else if ((isOnline != null || presenceStatus != null) && !isGroup) {
-            val effectiveStatus = when {
-                presenceStatus == "dnd" -> "dnd"
-                presenceStatus == "idle" -> "idle"
-                presenceStatus == "offline" -> "offline"
-                presenceStatus == "online" -> "online"
-                isOnline == true -> "online"
-                else -> "offline"
+            val effectiveOnline = when {
+                presenceStatus == "offline" -> false
+                isOnline != null -> isOnline
+                presenceStatus == "online" -> true
+                else -> false
             }
             val dotColor by animateColorAsState(
-                targetValue = when (effectiveStatus) {
-                    "online" -> DiscordGreen
-                    "idle" -> DiscordIdle
-                    "dnd" -> DiscordDnd
-                    else -> DiscordOfflineGray
-                },
+                targetValue = if (effectiveOnline) DiscordGreen else DiscordOfflineGray,
                 label = "discord_status_dot"
             )
             val dotOuterSize = (size * 0.30f).coerceIn(11.dp, 20.dp)
@@ -247,7 +240,7 @@ fun PeerAvatar(
                     .padding(cutoutPad),
                 contentAlignment = Alignment.Center
             ) {
-                if (effectiveStatus == "offline") {
+                if (!effectiveOnline) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -262,19 +255,8 @@ fun PeerAvatar(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(CircleShape)
-                            .background(dotColor),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (effectiveStatus == "dnd") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(0.58f)
-                                    .size(height = 2.dp, width = dotOuterSize * 0.4f)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(MaterialTheme.colorScheme.background)
-                            )
-                        }
-                    }
+                            .background(dotColor)
+                    )
                 }
             }
         }

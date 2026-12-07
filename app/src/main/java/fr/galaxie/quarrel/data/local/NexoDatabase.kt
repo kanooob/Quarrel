@@ -14,9 +14,10 @@ import java.util.concurrent.ConcurrentHashMap
         ChatMessageEntity::class,
         FeedPostEntity::class,
         OutboxPacketEntity::class,
-        ServerEntity::class
+        ServerEntity::class,
+        PostCommentEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class NexoDatabase : RoomDatabase() {
@@ -25,6 +26,7 @@ abstract class NexoDatabase : RoomDatabase() {
     abstract fun feedPostDao(): FeedPostDao
     abstract fun outboxDao(): OutboxDao
     abstract fun serverDao(): ServerDao
+    abstract fun postCommentDao(): PostCommentDao
 
     companion object {
         private val instances = ConcurrentHashMap<String, NexoDatabase>()
@@ -147,6 +149,24 @@ abstract class NexoDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS post_comments (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        postId TEXT NOT NULL,
+                        authorId TEXT NOT NULL,
+                        authorName TEXT NOT NULL,
+                        authorNostrPubHex TEXT,
+                        text TEXT NOT NULL,
+                        timestamp INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context, dbName: String = "nexo_p2p.db"): NexoDatabase {
             val safeName = dbName.trim().ifBlank { "nexo_p2p.db" }
             return instances[safeName] ?: synchronized(this) {
@@ -165,7 +185,8 @@ abstract class NexoDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                     .also { instances[safeName] = it }

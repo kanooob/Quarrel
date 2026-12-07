@@ -1,9 +1,11 @@
 package fr.galaxie.quarrel.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -11,6 +13,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -115,6 +119,7 @@ import fr.galaxie.quarrel.ui.components.formatRelativeTime
 import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
 import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
+import fr.galaxie.quarrel.ui.theme.DiscordGreen
 import fr.galaxie.quarrel.ui.theme.OlivePrimaryLight
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapYellow
@@ -148,12 +153,22 @@ fun PeerProfileScreen(
     onLeaveGroup: () -> Unit = {},
     onOpenChat: () -> Unit,
     onOpenCameraForPeer: (() -> Unit)? = null,
+    onStartCall: (() -> Unit)? = null,
     onShowFeedback: (String) -> Unit,
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onStartCall?.invoke()
+        } else {
+            onShowFeedback("Permission micro requise pour passer un appel audio.")
+        }
+    }
     var selectedTab by remember { mutableIntStateOf(0) }
     var zoomedFile by remember { mutableStateOf<File?>(null) }
     var showEditNicknameDialog by remember { mutableStateOf(false) }
@@ -376,7 +391,7 @@ fun PeerProfileScreen(
                         peerId = peer.peerId,
                         size = 80.dp,
                         isOnline = if (peer.isGroup) null else peer.isOnline,
-                        presenceStatus = if (peer.isGroup) null else peer.presenceStatus.ifBlank { if (peer.isOnline) "online" else "offline" },
+                        presenceStatus = if (peer.isGroup) null else if (peer.isOnline) "online" else "offline",
                         avatarPath = peer.avatarPath,
                         isGroup = peer.isGroup,
                         onClick = {
@@ -435,7 +450,9 @@ fun PeerProfileScreen(
                             )
                         }
 
-                        if (peer.locationLabel.isNotBlank()) {
+                        val hasFreshLocation = peer.locationLabel.isNotBlank() &&
+                            (peer.locationUpdatedAt == 0L || (System.currentTimeMillis() - peer.locationUpdatedAt) < NexoRepository.LOCATION_TTL_MS)
+                        if (hasFreshLocation) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -458,7 +475,8 @@ fun PeerProfileScreen(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Button(
                         onClick = onOpenChat,
@@ -495,6 +513,34 @@ fun PeerProfileScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Envoyer photo", color = SnapBlue, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    if (onStartCall != null && !peer.isGroup && peer.isApproved && !peer.isBlocked) {
+                        IconButton(
+                            onClick = {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) {
+                                    onStartCall()
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(DiscordGreen.copy(alpha = 0.18f))
+                                .minimumInteractiveComponentSize()
+                                .testTag("peer_profile_call_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Call,
+                                contentDescription = "Appeler ${peer.displayName}",
+                                tint = DiscordGreen,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
                     }
                 }

@@ -1,11 +1,24 @@
 package fr.galaxie.quarrel.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,14 +34,17 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
@@ -38,6 +54,9 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,6 +65,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,26 +83,35 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import fr.galaxie.quarrel.R
+import fr.galaxie.quarrel.camera.PhotoFilter
+import fr.galaxie.quarrel.camera.PhotoProcessor
 import fr.galaxie.quarrel.data.identity.LocalIdentity
-import fr.galaxie.quarrel.data.local.ActivityType
 import fr.galaxie.quarrel.data.local.FeedPostEntity
 import fr.galaxie.quarrel.data.local.PeerEntity
+import fr.galaxie.quarrel.data.local.PostCommentEntity
 import fr.galaxie.quarrel.data.local.PostSourceType
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.federation.FederationSyncState
@@ -96,11 +126,85 @@ import fr.galaxie.quarrel.ui.theme.SnapPink
 import fr.galaxie.quarrel.ui.theme.SnapYellow
 import fr.galaxie.quarrel.ui.theme.SnapYellowInk
 import fr.galaxie.quarrel.ui.theme.WarmCoral
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
+enum class FeedFilter(val label: String) {
+    ALL("Tous"),
+    PHOTOS("Photos"),
+    TEXT("Textes"),
+    MINE("Moi"),
+    PRIVATE("Privés")
+}
+
+fun filterFeedPosts(
+    posts: List<FeedPostEntity>,
+    filter: FeedFilter,
+    searchQuery: String,
+    selectedFriend: PeerEntity?,
+    myPeerId: String?,
+    myNostrPubHex: String?,
+    peers: List<PeerEntity> = emptyList()
+): List<FeedPostEntity> {
+    val q = searchQuery.trim().lowercase()
+    return posts.filter { post ->
+        val isMine = (!myPeerId.isNullOrBlank() && post.authorId == myPeerId) ||
+            (!myNostrPubHex.isNullOrBlank() && post.authorNostrPubHex.equals(myNostrPubHex, ignoreCase = true))
+
+        if (selectedFriend != null) {
+            val matchesFriend = post.authorId == selectedFriend.peerId ||
+                (!selectedFriend.nostrPubHex.isNullOrBlank() &&
+                    post.authorNostrPubHex.equals(selectedFriend.nostrPubHex, ignoreCase = true))
+            if (!matchesFriend) return@filter false
+        }
+
+        val hasImage = !post.imagePath.isNullOrBlank() || !post.remoteImageUrl.isNullOrBlank()
+        val matchesFilter = when (filter) {
+            FeedFilter.ALL -> true
+            FeedFilter.PHOTOS -> hasImage
+            FeedFilter.TEXT -> !hasImage
+            FeedFilter.MINE -> isMine
+            FeedFilter.PRIVATE -> !post.audiencePeerId.isNullOrBlank()
+        }
+        if (!matchesFilter) return@filter false
+
+        if (q.isNotEmpty()) {
+            val matchedPeerName = if (isMine) {
+                "moi"
+            } else {
+                peers.find {
+                    !it.isGroup && (
+                        it.peerId == post.authorId ||
+                            (!post.authorNostrPubHex.isNullOrBlank() &&
+                                it.nostrPubHex.equals(post.authorNostrPubHex, ignoreCase = true))
+                        )
+                }?.displayName.orEmpty()
+            }
+            val matchesQuery = post.caption.lowercase().contains(q) ||
+                post.authorName.lowercase().contains(q) ||
+                matchedPeerName.lowercase().contains(q)
+            if (!matchesQuery) return@filter false
+        }
+        true
+    }
+}
+
+fun partitionFeedPosts(
+    posts: List<FeedPostEntity>,
+    lastSeenTimestamp: Long
+): Pair<List<FeedPostEntity>, List<FeedPostEntity>> {
+    if (lastSeenTimestamp <= 0L) return emptyList<FeedPostEntity>() to posts
+    val unseen = posts.filter { it.timestamp > lastSeenTimestamp }
+    val seen = posts.filter { it.timestamp <= lastSeenTimestamp }
+    return unseen to seen
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FeedScreen(
     identity: LocalIdentity?,
@@ -109,6 +213,7 @@ fun FeedScreen(
     pendingServerPeers: List<PeerEntity>,
     servers: List<ServerEntity>,
     posts: List<FeedPostEntity>,
+    commentsByPost: Map<String, List<PostCommentEntity>> = emptyMap(),
     p2pStatus: P2pStatus,
     federationSyncState: FederationSyncState,
     pendingOutboxCount: Int,
@@ -116,28 +221,144 @@ fun FeedScreen(
     onOpenQrConnect: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenCameraTab: () -> Unit,
-    onPublishTextPost: (String) -> Unit,
+    onPublishTextPost: (String, List<String>) -> Unit,
+    onPublishGalleryPhotoPost: (ByteArray, String, List<String>) -> Unit = { _, _, _ -> },
     onToggleLike: (String) -> Unit,
+    onAddComment: (String, String) -> Unit = { _, _ -> },
+    onDeleteComment: (String, String) -> Unit = { _, _ -> },
     onEditPost: (String, String) -> Unit,
     onDeletePost: (String) -> Unit,
     onReplyToPost: (FeedPostEntity, PeerEntity?) -> Unit,
     onOpenPeerProfile: (PeerEntity) -> Unit,
     onOpenChat: ((String) -> Unit)? = null,
+    onStartCall: ((PeerEntity) -> Unit)? = null,
     onBlockPeer: (String) -> Unit = {},
     onAcceptPendingRequest: (PeerInvitePayload) -> Unit,
     onDismissPendingRequest: (String) -> Unit,
     onApproveServerPeer: (String) -> Unit,
     onRejectServerPeer: (String) -> Unit,
+    onMarkFeedSeen: (Long) -> Unit = {},
+    onShowFeedback: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
     var draftText by remember { mutableStateOf("") }
+    var pendingImageBytes by remember { mutableStateOf<ByteArray?>(null) }
+    val pendingImageBitmap = remember(pendingImageBytes) {
+        pendingImageBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+        }
+    }
     var zoomedImageModel by remember { mutableStateOf<Any?>(null) }
     var postToEdit by remember { mutableStateOf<FeedPostEntity?>(null) }
     var postToDeleteId by remember { mutableStateOf<String?>(null) }
+    var activeCommentsPostId by remember { mutableStateOf<String?>(null) }
     var peerToBlock by remember { mutableStateOf<PeerEntity?>(null) }
     var pendingServerPeerToReject by remember { mutableStateOf<PeerEntity?>(null) }
     var pendingP2pPeerToDismiss by remember { mutableStateOf<PeerInvitePayload?>(null) }
     var manualRefreshPending by remember { mutableStateOf(false) }
+    var showComposerAudienceDialog by remember { mutableStateOf(false) }
+    var selectedAudiencePeerIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    var showSearchBar by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf(FeedFilter.ALL) }
+    var selectedFriendId by remember { mutableStateOf<String?>(null) }
+    var pendingCallFriend by remember { mutableStateOf<PeerEntity?>(null) }
+
+    val galleryPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val jpegBytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream)?.let { raw ->
+                            val scaled = PhotoProcessor.rotateAndScaleBitmap(raw, 0f, false, 1280)
+                            PhotoProcessor.applyFilterAndEncodeJpeg(scaled, PhotoFilter.ORIGINAL, false)
+                        }
+                    }
+                }
+                if (jpegBytes != null) {
+                    pendingImageBytes = jpegBytes
+                } else {
+                    onShowFeedback("Impossible de charger cette image.")
+                }
+            }
+        }
+    }
+
+    val callMicLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val friendToCall = pendingCallFriend
+        pendingCallFriend = null
+        if (granted && friendToCall != null) {
+            onStartCall?.invoke(friendToCall)
+        } else if (!granted) {
+            onShowFeedback("Permission micro requise pour passer un appel audio.")
+        }
+    }
+
+    val selectedAudiencePeers = remember(peers, selectedAudiencePeerIds) {
+        peers.filter { it.peerId in selectedAudiencePeerIds }
+    }
+
+    val storyFriends = remember(peers) { peers.filter { !it.isGroup } }
+    val selectedFriend = remember(storyFriends, selectedFriendId) {
+        storyFriends.find { it.peerId == selectedFriendId }
+    }
+    val isFilteredView = selectedFilter != FeedFilter.ALL || searchQuery.isNotBlank() || selectedFriend != null
+    val filteredPosts = remember(
+        posts,
+        selectedFilter,
+        searchQuery,
+        selectedFriend,
+        identity?.peerId,
+        identity?.nostrPublicKeyHex,
+        peers
+    ) {
+        filterFeedPosts(
+            posts = posts,
+            filter = selectedFilter,
+            searchQuery = searchQuery,
+            selectedFriend = selectedFriend,
+            myPeerId = identity?.peerId,
+            myNostrPubHex = identity?.nostrPublicKeyHex,
+            peers = peers
+        )
+    }
+
+    val initialWatermark = remember(identity?.peerId) {
+        identity?.lastSeenFeedTimestamp ?: 0L
+    }
+    val (unseenPosts, seenPosts) = remember(posts, initialWatermark) {
+        partitionFeedPosts(posts, initialWatermark)
+    }
+    val headerItemCount = remember(
+        showSearchBar,
+        storyFriends.size,
+        selectedFriend != null,
+        pendingServerPeers.size,
+        p2pStatus.pendingPeerRequests.size,
+        posts.isNotEmpty()
+    ) {
+        1 +
+            (if (showSearchBar) 1 else 0) +
+            (if (storyFriends.isNotEmpty()) 1 else 0) +
+            (if (selectedFriend != null) 1 else 0) +
+            pendingServerPeers.size +
+            p2pStatus.pendingPeerRequests.size +
+            1 +
+            (if (posts.isNotEmpty()) 1 else 0)
+    }
+    val listState = rememberLazyListState()
+    var didInitialAnchor by remember(identity?.peerId, initialWatermark) {
+        mutableStateOf(false)
+    }
 
     val showActivity = true
     val isSyncing = p2pStatus.isSyncing || federationSyncState.isSyncing
@@ -149,6 +370,43 @@ fun FeedScreen(
             manualRefreshPending = false
         }
     }
+
+    LaunchedEffect(
+        identity?.peerId,
+        initialWatermark,
+        posts.size,
+        headerItemCount,
+        unseenPosts.size,
+        seenPosts.size,
+        isFilteredView
+    ) {
+        if (!didInitialAnchor && !isFilteredView && posts.isNotEmpty()) {
+            if (unseenPosts.isNotEmpty() && seenPosts.isNotEmpty()) {
+                val dividerIndex = (headerItemCount + unseenPosts.size).coerceAtLeast(0)
+                listState.scrollToItem(index = dividerIndex)
+            }
+            didInitialAnchor = true
+        }
+    }
+
+    LaunchedEffect(didInitialAnchor, posts, listState, isFilteredView) {
+        if (!didInitialAnchor || isFilteredView || posts.isEmpty()) return@LaunchedEffect
+        val postTsByKey = posts.associate { "post_${it.id}" to it.timestamp }
+        snapshotFlow {
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                postTsByKey[info.key as? String]
+            }.maxOrNull() ?: 0L
+        }.collectLatest { maxVisibleTs ->
+            if (maxVisibleTs > 0L) {
+                delay(250L)
+                onMarkFeedSeen(maxVisibleTs)
+            }
+        }
+    }
+
+    val showJumpToNew = !isFilteredView &&
+        unseenPosts.isNotEmpty() &&
+        listState.firstVisibleItemIndex > headerItemCount
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -166,6 +424,7 @@ fun FeedScreen(
                 .statusBarsPadding()
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -187,7 +446,7 @@ fun FeedScreen(
                                 peerId = identity.peerId,
                                 size = 40.dp,
                                 isOnline = isSelfOnline,
-                                presenceStatus = if (!isSelfOnline) "offline" else if (identity.discordUserId.isNotBlank()) identity.discordStatus else "online",
+                                presenceStatus = if (isSelfOnline) "online" else "offline",
                                 avatarPath = identity.avatarPath,
                                 onClick = onOpenProfile
                             )
@@ -211,13 +470,39 @@ fun FeedScreen(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         DiscreetServerStatusBadge(
                             servers = servers,
                             isSyncing = isSyncing,
                             onSyncNow = onSyncNow
                         )
+                        IconButton(
+                            onClick = {
+                                if (showSearchBar) {
+                                    searchQuery = ""
+                                    showSearchBar = false
+                                } else {
+                                    showSearchBar = true
+                                }
+                            },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (showSearchBar) SnapYellow.copy(alpha = 0.22f)
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .minimumInteractiveComponentSize()
+                                .testTag("feed_search_toggle_button")
+                        ) {
+                            Icon(
+                                imageVector = if (showSearchBar) Icons.Filled.Close else Icons.Filled.Search,
+                                contentDescription = if (showSearchBar) "Fermer la recherche" else "Rechercher",
+                                tint = if (showSearchBar) SnapYellow else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                         IconButton(
                             onClick = onOpenQrConnect,
                             modifier = Modifier
@@ -238,7 +523,47 @@ fun FeedScreen(
                 }
             }
 
-            val storyFriends = peers.filter { !it.isGroup }
+            if (showSearchBar) {
+                item(key = "search_bar") {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Rechercher un moment ou un ami…") },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Effacer la recherche"
+                                    )
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surface,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                            focusedBorderColor = SnapYellow,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("feed_search_input")
+                    )
+                }
+            }
+
             if (storyFriends.isNotEmpty()) {
                 item(key = "friends_story_strip") {
                     LazyRow(
@@ -246,13 +571,22 @@ fun FeedScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(storyFriends, key = { "story_${it.peerId}" }) { friend ->
+                            val isSelected = selectedFriendId == friend.peerId
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
                                     .widthIn(min = 72.dp, max = 104.dp)
                                     .clip(RoundedCornerShape(14.dp))
-                                    .clickable { onOpenPeerProfile(friend) }
-                                    .padding(horizontal = 4.dp, vertical = 4.dp)
+                                    .let { m ->
+                                        if (isSelected) {
+                                            m.background(SnapYellow.copy(alpha = 0.14f))
+                                                .border(1.5.dp, SnapYellow, RoundedCornerShape(14.dp))
+                                        } else m
+                                    }
+                                    .clickable {
+                                        selectedFriendId = if (isSelected) null else friend.peerId
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp)
                                     .testTag("story_ring_peer_${friend.peerId}")
                             ) {
                                 PeerAvatar(
@@ -260,15 +594,15 @@ fun FeedScreen(
                                     peerId = friend.peerId,
                                     size = 56.dp,
                                     isOnline = friend.isOnline,
-                                    presenceStatus = friend.presenceStatus.ifBlank { if (friend.isOnline) "online" else "offline" },
+                                    presenceStatus = if (friend.isOnline) "online" else "offline",
                                     avatarPath = friend.avatarPath
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = friend.displayName.substringBefore(" "),
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                    color = if (isSelected) SnapYellow else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -283,6 +617,39 @@ fun FeedScreen(
                             }
                         }
                     }
+                }
+            }
+
+            selectedFriend?.let { friend ->
+                item(key = "friend_spotlight_${friend.peerId}") {
+                    val friendPostsCount = remember(posts, friend.peerId, friend.nostrPubHex) {
+                        posts.count { post ->
+                            post.authorId == friend.peerId ||
+                                (!friend.nostrPubHex.isNullOrBlank() &&
+                                    post.authorNostrPubHex.equals(friend.nostrPubHex, ignoreCase = true))
+                        }
+                    }
+                    FriendSpotlightCard(
+                        friend = friend,
+                        postsCount = friendPostsCount,
+                        onOpenChat = onOpenChat?.let { openChat -> { openChat(friend.peerId) } },
+                        onStartCall = onStartCall?.let { startCall ->
+                            {
+                                val hasMic = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic) {
+                                    startCall(friend)
+                                } else {
+                                    pendingCallFriend = friend
+                                    callMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            }
+                        },
+                        onOpenProfile = { onOpenPeerProfile(friend) },
+                        onClearSelection = { selectedFriendId = null }
+                    )
                 }
             }
 
@@ -328,7 +695,7 @@ fun FeedScreen(
                                 peerId = identity?.peerId ?: "me",
                                 size = 38.dp,
                                 isOnline = isSelfOnline,
-                                presenceStatus = if (!isSelfOnline) "offline" else if (identity?.discordUserId?.isNotBlank() == true) identity.discordStatus else "online",
+                                presenceStatus = if (isSelfOnline) "online" else "offline",
                                 avatarPath = identity?.avatarPath,
                                 onClick = onOpenProfile
                             )
@@ -337,7 +704,8 @@ fun FeedScreen(
                                 onValueChange = { if (it.length <= 280) draftText = it },
                                 placeholder = {
                                     Text(
-                                        "Partager un moment avec tes amis…",
+                                        if (pendingImageBytes != null) "Ajouter une légende à cette photo…"
+                                        else "Partager un moment avec tes amis…",
                                         style = MaterialTheme.typography.bodyMedium
                                     )
                                 },
@@ -355,45 +723,170 @@ fun FeedScreen(
                             )
                         }
 
+                        if (pendingImageBitmap != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 220.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                Image(
+                                    bitmap = pendingImageBitmap,
+                                    contentDescription = "Aperçu de la photo sélectionnée",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 140.dp, max = 220.dp)
+                                )
+                                IconButton(
+                                    onClick = { pendingImageBytes = null },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("composer_remove_image_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Retirer l'image",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = SnapBlue.copy(alpha = 0.16f),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .clickable(onClick = onOpenCameraTab)
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("composer_camera_button")
+                            FlowRow(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = SnapBlue.copy(alpha = 0.16f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable(onClick = onOpenCameraTab)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("composer_camera_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.CameraAlt,
-                                        contentDescription = "Prendre une photo",
-                                        tint = SnapBlue,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Photo",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = SnapBlue
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CameraAlt,
+                                            contentDescription = "Prendre une photo",
+                                            tint = SnapBlue,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "Photo",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = SnapBlue
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = SnapPink.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable {
+                                            galleryPicker.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        }
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("composer_gallery_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.PhotoLibrary,
+                                            contentDescription = "Choisir depuis la galerie",
+                                            tint = SnapPink,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "Galerie",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = SnapPink
+                                        )
+                                    }
+                                }
+                                if (peers.isNotEmpty()) {
+                                    val audienceText = if (selectedAudiencePeers.isEmpty()) {
+                                        "Tous ▾"
+                                    } else {
+                                        "${selectedAudiencePeers.joinToString(", ") { it.displayName }} ▾"
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (selectedAudiencePeers.isNotEmpty()) {
+                                            SnapYellow.copy(alpha = 0.22f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
+                                        },
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable { showComposerAudienceDialog = true }
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("feed_composer_audience_button")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Group,
+                                                contentDescription = "Destinataires du post",
+                                                tint = if (selectedAudiencePeers.isNotEmpty()) SnapYellow else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Text(
+                                                text = audienceText,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (selectedAudiencePeers.isNotEmpty()) SnapYellow else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
+                            Spacer(modifier = Modifier.width(8.dp))
+
                             Button(
                                 onClick = {
-                                    onPublishTextPost(draftText)
+                                    val attachedBytes = pendingImageBytes
+                                    val targets = selectedAudiencePeerIds.toList()
+                                    if (attachedBytes != null) {
+                                        onPublishGalleryPhotoPost(attachedBytes, draftText, targets)
+                                    } else {
+                                        onPublishTextPost(draftText, targets)
+                                    }
                                     draftText = ""
+                                    pendingImageBytes = null
+                                    selectedAudiencePeerIds = emptySet()
+                                    onMarkFeedSeen(System.currentTimeMillis())
                                 },
-                                enabled = draftText.isNotBlank(),
+                                enabled = draftText.isNotBlank() || pendingImageBytes != null,
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("publish_tweet_button"),
@@ -416,6 +909,39 @@ fun FeedScreen(
                 }
             }
 
+            if (posts.isNotEmpty()) {
+                item(key = "filter_chips_bar") {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(FeedFilter.entries, key = { it.name }) { filter ->
+                            val selected = selectedFilter == filter
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectedFilter = filter },
+                                label = {
+                                    Text(
+                                        text = filter.label,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = SnapYellow.copy(alpha = 0.22f),
+                                    selectedLabelColor = SnapYellow
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = SnapYellow.copy(alpha = 0.65f)
+                                ),
+                                modifier = Modifier.testTag("feed_filter_chip_${filter.name.lowercase()}")
+                            )
+                        }
+                    }
+                }
+            }
+
             if (posts.isEmpty()) {
                 item(key = "empty_feed") {
                     EmptyFeedCard(
@@ -423,10 +949,77 @@ fun FeedScreen(
                         onOpenCameraTab = onOpenCameraTab
                     )
                 }
+            } else if (isFilteredView) {
+                if (filteredPosts.isEmpty()) {
+                    item(key = "empty_filtered_feed") {
+                        EmptyFilterFeedCard(
+                            onResetFilters = {
+                                selectedFilter = FeedFilter.ALL
+                                searchQuery = ""
+                                selectedFriendId = null
+                            }
+                        )
+                    }
+                } else {
+                    items(items = filteredPosts, key = { "post_${it.id}" }) { post ->
+                        val isMine = post.authorId == identity?.peerId ||
+                            (post.authorNostrPubHex != null && identity?.nostrPublicKeyHex != null &&
+                                post.authorNostrPubHex.equals(identity.nostrPublicKeyHex, ignoreCase = true))
+                        val peer = peers.find {
+                            !it.isGroup && (
+                                it.peerId == post.authorId ||
+                                    (post.authorNostrPubHex != null && it.nostrPubHex.equals(post.authorNostrPubHex, ignoreCase = true))
+                                )
+                        }
+                        FeedPostCard(
+                            post = post,
+                            isMine = isMine,
+                            isSelfOnline = isSelfOnline,
+                            peer = peer,
+                            allPeers = peers,
+                            myIdentity = identity,
+                            myAvatarPath = identity?.avatarPath,
+                            commentsCount = commentsByPost[post.id]?.size ?: 0,
+                            onToggleLike = { onToggleLike(post.id) },
+                            onOpenComments = { activeCommentsPostId = post.id },
+                            onCopyText = {
+                                clipboardManager.setText(AnnotatedString(post.caption))
+                                onShowFeedback("Texte copié")
+                            },
+                            onEdit = { postToEdit = post },
+                            onDelete = { postToDeleteId = post.id },
+                            onAvatarClick = {
+                                if (isMine) {
+                                    onOpenProfile()
+                                } else if (peer != null) {
+                                    onOpenPeerProfile(peer)
+                                }
+                            },
+                            onReplyWithPost = {
+                                if (!isMine) {
+                                    onReplyToPost(post, peer)
+                                }
+                            },
+                            onOpenPeerProfile = {
+                                if (peer != null) {
+                                    onOpenPeerProfile(peer)
+                                }
+                            },
+                            onOpenChat = onOpenChat,
+                            onBlockAuthor = {
+                                if (peer != null) {
+                                    peerToBlock = peer
+                                }
+                            },
+                            onImageClick = { model -> zoomedImageModel = model }
+                        )
+                    }
+                }
             } else {
-                items(items = posts, key = { it.id }) { post ->
+                items(items = unseenPosts, key = { "post_${it.id}" }) { post ->
                     val isMine = post.authorId == identity?.peerId ||
-                        (post.authorNostrPubHex != null && post.authorNostrPubHex == identity?.nostrPublicKeyHex)
+                        (post.authorNostrPubHex != null && identity?.nostrPublicKeyHex != null &&
+                            post.authorNostrPubHex.equals(identity.nostrPublicKeyHex, ignoreCase = true))
                     val peer = peers.find {
                         !it.isGroup && (
                             it.peerId == post.authorId ||
@@ -440,9 +1033,103 @@ fun FeedScreen(
                         peer = peer,
                         allPeers = peers,
                         myIdentity = identity,
-                        showActivity = showActivity,
                         myAvatarPath = identity?.avatarPath,
+                        commentsCount = commentsByPost[post.id]?.size ?: 0,
                         onToggleLike = { onToggleLike(post.id) },
+                        onOpenComments = { activeCommentsPostId = post.id },
+                        onCopyText = {
+                            clipboardManager.setText(AnnotatedString(post.caption))
+                            onShowFeedback("Texte copié")
+                        },
+                        onEdit = { postToEdit = post },
+                        onDelete = { postToDeleteId = post.id },
+                        onAvatarClick = {
+                            if (isMine) {
+                                onOpenProfile()
+                            } else if (peer != null) {
+                                onOpenPeerProfile(peer)
+                            }
+                        },
+                        onReplyWithPost = {
+                            if (!isMine) {
+                                onReplyToPost(post, peer)
+                            }
+                        },
+                        onOpenPeerProfile = {
+                            if (peer != null) {
+                                onOpenPeerProfile(peer)
+                            }
+                        },
+                        onOpenChat = onOpenChat,
+                        onBlockAuthor = {
+                            if (peer != null) {
+                                peerToBlock = peer
+                            }
+                        },
+                        onImageClick = { model -> zoomedImageModel = model }
+                    )
+                }
+
+                if (unseenPosts.isNotEmpty() && seenPosts.isNotEmpty()) {
+                    item(key = "feed_seen_divider") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .testTag("feed_seen_divider"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(
+                                modifier = Modifier.weight(1f),
+                                color = SnapYellow.copy(alpha = 0.35f)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = SnapYellow.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "Nouveaux posts au-dessus ↑ • Déjà vus",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SnapYellow,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                                )
+                            }
+                            HorizontalDivider(
+                                modifier = Modifier.weight(1f),
+                                color = SnapYellow.copy(alpha = 0.35f)
+                            )
+                        }
+                    }
+                }
+
+                items(items = seenPosts, key = { "post_${it.id}" }) { post ->
+                    val isMine = post.authorId == identity?.peerId ||
+                        (post.authorNostrPubHex != null && identity?.nostrPublicKeyHex != null &&
+                            post.authorNostrPubHex.equals(identity.nostrPublicKeyHex, ignoreCase = true))
+                    val peer = peers.find {
+                        !it.isGroup && (
+                            it.peerId == post.authorId ||
+                                (post.authorNostrPubHex != null && it.nostrPubHex.equals(post.authorNostrPubHex, ignoreCase = true))
+                            )
+                    }
+                    FeedPostCard(
+                        post = post,
+                        isMine = isMine,
+                        isSelfOnline = isSelfOnline,
+                        peer = peer,
+                        allPeers = peers,
+                        myIdentity = identity,
+                        myAvatarPath = identity?.avatarPath,
+                        commentsCount = commentsByPost[post.id]?.size ?: 0,
+                        onToggleLike = { onToggleLike(post.id) },
+                        onOpenComments = { activeCommentsPostId = post.id },
+                        onCopyText = {
+                            clipboardManager.setText(AnnotatedString(post.caption))
+                            onShowFeedback("Texte copié")
+                        },
                         onEdit = { postToEdit = post },
                         onDelete = { postToDeleteId = post.id },
                         onAvatarClick = {
@@ -473,7 +1160,66 @@ fun FeedScreen(
                 }
             }
         }
+
+            AnimatedVisibility(
+                visible = showJumpToNew,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = SnapYellow,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable {
+                            scope.launch {
+                                listState.animateScrollToItem(headerItemCount.coerceAtLeast(0))
+                            }
+                        }
+                        .minimumInteractiveComponentSize()
+                        .testTag("feed_jump_to_new_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ArrowUpward,
+                            contentDescription = "Aller aux nouveaux posts",
+                            tint = SnapYellowInk,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (unseenPosts.size == 1) {
+                                "1 nouveau post"
+                            } else {
+                                "${unseenPosts.size} nouveaux posts"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = SnapYellowInk
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    if (showComposerAudienceDialog && peers.isNotEmpty()) {
+        AudiencePickerDialog(
+            peers = peers,
+            selectedIds = selectedAudiencePeerIds,
+            onDismiss = { showComposerAudienceDialog = false },
+            onConfirm = { nextIds ->
+                selectedAudiencePeerIds = nextIds
+                showComposerAudienceDialog = false
+            }
+        )
     }
 
     if (zoomedImageModel != null) {
@@ -679,6 +1425,25 @@ fun FeedScreen(
             }
         )
     }
+
+    val activeCommentsPost = activeCommentsPostId?.let { id -> posts.find { it.id == id } }
+    if (activeCommentsPost != null) {
+        val isPostMine = activeCommentsPost.authorId == identity?.peerId ||
+            (!activeCommentsPost.authorNostrPubHex.isNullOrBlank() &&
+                !identity?.nostrPublicKeyHex.isNullOrBlank() &&
+                activeCommentsPost.authorNostrPubHex.equals(identity.nostrPublicKeyHex, ignoreCase = true))
+        FeedCommentsBottomSheet(
+            post = activeCommentsPost,
+            isPostMine = isPostMine,
+            comments = commentsByPost[activeCommentsPost.id].orEmpty(),
+            peers = peers,
+            myIdentity = identity,
+            isSelfOnline = isSelfOnline,
+            onAddComment = { text -> onAddComment(activeCommentsPost.id, text) },
+            onDeleteComment = { commentId -> onDeleteComment(activeCommentsPost.id, commentId) },
+            onDismiss = { activeCommentsPostId = null }
+        )
+    }
 }
 
 @Composable
@@ -804,9 +1569,11 @@ private fun FeedPostCard(
     peer: PeerEntity?,
     allPeers: List<PeerEntity>,
     myIdentity: LocalIdentity?,
-    showActivity: Boolean,
     myAvatarPath: String?,
+    commentsCount: Int,
     onToggleLike: () -> Unit,
+    onOpenComments: () -> Unit,
+    onCopyText: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onAvatarClick: () -> Unit,
@@ -850,10 +1617,15 @@ private fun FeedPostCard(
                         .weight(1f)
                         .clickable(onClick = onAvatarClick)
                 ) {
+                    val displayAuthorName = when {
+                        isMine -> myIdentity?.displayName?.ifBlank { post.authorName } ?: post.authorName
+                        peer != null -> peer.displayName
+                        else -> post.authorName
+                    }
                     if (!post.authorAvatarUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = post.authorAvatarUrl,
-                            contentDescription = post.authorName,
+                            contentDescription = displayAuthorName,
                             modifier = Modifier
                                 .size(40.dp)
                                 .clip(CircleShape),
@@ -861,18 +1633,22 @@ private fun FeedPostCard(
                         )
                     } else {
                         PeerAvatar(
-                            name = post.authorName,
+                            name = displayAuthorName,
                             peerId = post.authorId,
                             size = 40.dp,
                             isOnline = if (isMine) isSelfOnline else peer?.isOnline,
-                            presenceStatus = if (isMine) null else peer?.let { it.presenceStatus.ifBlank { if (it.isOnline) "online" else "offline" } },
+                            presenceStatus = if (isMine) {
+                                if (isSelfOnline) "online" else "offline"
+                            } else {
+                                peer?.let { if (it.isOnline) "online" else "offline" }
+                            },
                             avatarPath = if (isMine) myAvatarPath else peer?.avatarPath,
                             onClick = onAvatarClick
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = if (isMine && !post.authorName.contains("(Moi)")) "${post.authorName} (Moi)" else post.authorName,
+                            text = if (isMine && !displayAuthorName.contains("(Moi)")) "$displayAuthorName (Moi)" else displayAuthorName,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
@@ -887,13 +1663,6 @@ private fun FeedPostCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (!isMine && peer != null && !peer.isGroup && showActivity && peer.activityType.isNotBlank()) {
-                            ActivityStatusPill(
-                                activityType = peer.activityType,
-                                activityDetail = peer.activityDetail,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
                         val audienceIds = remember(post.audiencePeerId) {
                             post.audiencePeerId
                                 ?.split(",")
@@ -913,15 +1682,26 @@ private fun FeedPostCard(
                                 .orEmpty()
                         }
                         if (audienceIds.isNotEmpty() || cleanedAudienceLabel.isNotBlank()) {
-                            val audienceText = when {
-                                targetedPeers.isNotEmpty() -> targetedPeers.joinToString(", ") { it.displayName }
-                                cleanedAudienceLabel.isNotBlank() -> cleanedAudienceLabel
-                                else -> "Discussion privée"
-                            }
                             val isGroupAudience = targetedPeers.any { it.isGroup } ||
                                 post.audienceLabel.contains("groupe", ignoreCase = true) ||
                                 audienceIds.any { it.startsWith("group_") }
-                            val singleTargetChatId = targetedPeers.singleOrNull()?.peerId
+                            val audienceText = when {
+                                isGroupAudience -> targetedPeers.firstOrNull { it.isGroup }?.displayName
+                                    ?: cleanedAudienceLabel.ifBlank { "Groupe" }
+                                isMine -> when {
+                                    targetedPeers.isNotEmpty() -> targetedPeers.joinToString(", ") { it.displayName }
+                                    cleanedAudienceLabel.isNotBlank() -> cleanedAudienceLabel
+                                    else -> "Discussion privée"
+                                }
+                                // Recipients must NEVER see who else received a private post
+                                else -> "Privé (pour toi)"
+                            }
+                            val targetChatId = when {
+                                isMine -> targetedPeers.singleOrNull()?.peerId
+                                isGroupAudience -> audienceIds.firstOrNull { it.startsWith("group_") }
+                                    ?: targetedPeers.firstOrNull { it.isGroup }?.peerId
+                                else -> peer?.peerId
+                            }
                             Surface(
                                 shape = RoundedCornerShape(50),
                                 color = SnapYellow.copy(alpha = 0.16f),
@@ -929,8 +1709,8 @@ private fun FeedPostCard(
                                     .padding(top = 3.dp)
                                     .clip(RoundedCornerShape(50))
                                     .let { m ->
-                                        if (singleTargetChatId != null && onOpenChat != null) {
-                                            m.clickable { onOpenChat(singleTargetChatId) }
+                                        if (targetChatId != null && onOpenChat != null) {
+                                            m.clickable { onOpenChat(targetChatId) }
                                         } else m
                                     }
                                     .testTag("feed_post_audience_badge_${post.id}")
@@ -941,8 +1721,12 @@ private fun FeedPostCard(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (isGroupAudience) Icons.Filled.Group else Icons.AutoMirrored.Filled.Chat,
-                                        contentDescription = "Chat cible : $audienceText",
+                                        imageVector = when {
+                                            isGroupAudience -> Icons.Filled.Group
+                                            !isMine -> Icons.Filled.Lock
+                                            else -> Icons.AutoMirrored.Filled.Chat
+                                        },
+                                        contentDescription = "Audience : $audienceText",
                                         tint = SnapYellow,
                                         modifier = Modifier.size(12.dp)
                                     )
@@ -961,23 +1745,9 @@ private fun FeedPostCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (post.filterName != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(SnapBlue.copy(alpha = 0.14f))
-                                .padding(horizontal = 9.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = post.filterName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SnapBlue
-                            )
-                        }
-                    }
 
                     val canDmFromMenu = !isMine && (post.sourceType == PostSourceType.P2P || post.authorNostrPubHex != null)
-                    val hasAnyMenuAction = isMine || canDmFromMenu || peer != null
+                    val hasAnyMenuAction = isMine || canDmFromMenu || peer != null || post.caption.isNotBlank()
                     if (hasAnyMenuAction) {
                         Box {
                             IconButton(
@@ -996,6 +1766,19 @@ private fun FeedPostCard(
                                 expanded = menuExpanded,
                                 onDismissRequest = { menuExpanded = false }
                             ) {
+                                if (post.caption.isNotBlank()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Copier le texte") },
+                                        leadingIcon = {
+                                            Icon(Icons.Filled.ContentCopy, contentDescription = null)
+                                        },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCopyText()
+                                        },
+                                        modifier = Modifier.testTag("feed_post_copy_${post.id}")
+                                    )
+                                }
                                 if (isMine) {
                                     DropdownMenuItem(
                                         text = { Text("Modifier") },
@@ -1130,38 +1913,131 @@ private fun FeedPostCard(
                         )
                     }
 
-                    val likedNames = remember(post.likedByJson, allPeers, myIdentity) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                if (commentsCount > 0) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                            )
+                            .clickable(onClick = onOpenComments)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("feed_post_comments_button_${post.id}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ChatBubbleOutline,
+                            contentDescription = "Commentaires",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (commentsCount > 0) "$commentsCount" else "Commenter",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    var showLikersDialog by remember(post.id) { mutableStateOf(false) }
+                    val likedEntries = remember(isMine, post.likedByJson, allPeers, myIdentity) {
+                        if (!isMine) return@remember emptyList()
                         val arr = runCatching { JSONArray(post.likedByJson) }.getOrNull() ?: return@remember emptyList()
                         val myIds = setOfNotNull(
                             "me",
-                            myIdentity?.peerId,
+                            myIdentity?.peerId?.lowercase(),
                             myIdentity?.nostrPublicKeyHex?.lowercase()
                         )
-                        buildList {
+                        buildList<Pair<String, PeerEntity?>> {
                             for (i in 0 until arr.length()) {
                                 val actor = arr.optString(i).trim()
                                 if (actor.isBlank()) continue
-                                val label = when {
-                                    actor.lowercase() in myIds -> "Moi"
-                                    else -> allPeers.find {
+                                if (actor.lowercase() in myIds) {
+                                    if (none { it.first == "Moi" }) add("Moi" to null)
+                                } else {
+                                    val matchedPeer = allPeers.find {
                                         !it.isGroup && (
                                             it.peerId == actor ||
                                                 it.nostrPubHex.equals(actor, ignoreCase = true)
                                             )
-                                    }?.displayName
+                                    }
+                                    val label = matchedPeer?.displayName ?: "Ami"
+                                    if (matchedPeer != null && none { it.second?.peerId == matchedPeer.peerId }) {
+                                        add(label to matchedPeer)
+                                    } else if (matchedPeer == null && none { it.first == label }) {
+                                        add(label to null)
+                                    }
                                 }
-                                if (!label.isNullOrBlank() && label !in this) add(label)
                             }
                         }
                     }
-                    if (likedNames.isNotEmpty()) {
-                        Text(
-                            text = "♥ ${likedNames.joinToString(", ")}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                    if (isMine && post.likesCount > 0 && likedEntries.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = SnapPink.copy(alpha = 0.10f),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(50))
+                                .clickable { showLikersDialog = true }
+                                .testTag("feed_post_likers_button_${post.id}")
+                        ) {
+                            Text(
+                                text = "♥ ${likedEntries.joinToString(", ") { it.first }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = SnapPink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    if (showLikersDialog && isMine) {
+                        AlertDialog(
+                            onDismissRequest = { showLikersDialog = false },
+                            title = {
+                                Text("J’aime (${post.likesCount})")
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    likedEntries.forEach { (label, likerPeer) ->
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            PeerAvatar(
+                                                name = label,
+                                                peerId = likerPeer?.peerId ?: (myIdentity?.peerId ?: "me"),
+                                                size = 34.dp,
+                                                isOnline = if (likerPeer != null) likerPeer.isOnline else isSelfOnline,
+                                                presenceStatus = if (likerPeer != null) {
+                                                    if (likerPeer.isOnline) "online" else "offline"
+                                                } else {
+                                                    if (isSelfOnline) "online" else "offline"
+                                                },
+                                                avatarPath = if (likerPeer != null) likerPeer.avatarPath else myAvatarPath
+                                            )
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = { showLikersDialog = false },
+                                    modifier = Modifier.testTag("feed_post_likers_close_${post.id}")
+                                ) {
+                                    Text("Fermer")
+                                }
+                            }
                         )
                     }
 

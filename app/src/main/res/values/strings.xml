@@ -23,6 +23,9 @@
     <string name="notif_channel_messages_desc">Notifications de nouveaux messages et photos de tes amis</string>
     <string name="notif_channel_requests">Demandes d’amis</string>
     <string name="notif_channel_requests_desc">Alertes quand quelqu’un veut t’ajouter sur Quarrel</string>
+    <string name="notif_channel_calls">Appels audio</string>
+    <string name="notif_channel_calls_desc">Alertes d’appels audio entrants en temps réel</string>
+    <string name="mic_permission_rationale">Autorise le microphone pour passer et recevoir des appels audio privés.</string>
     <string name="about_quarrel_title">À propos de Quarrel</string>
     <string name="quarrel_privacy_tagline">Messagerie privée chiffrée • Synchronisation cloud &amp; P2P</string>
 </resources>
