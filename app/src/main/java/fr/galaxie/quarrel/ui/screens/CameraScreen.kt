@@ -3,7 +3,6 @@ package fr.galaxie.quarrel.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -256,11 +255,7 @@ fun CameraScreen(
         if (uri != null) {
             scope.launch {
                 val bmp = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let { raw ->
-                            PhotoProcessor.rotateAndScaleBitmap(raw, 0f, false, 1080)
-                        }
-                    }
+                    PhotoProcessor.decodeSampledBitmapFromUri(context, uri, 1080, preferRgb565 = false)
                 }
                 if (bmp != null) {
                     capturedBitmap = bmp
@@ -691,12 +686,12 @@ private fun CameraLivePreview(
                 val hasGroup = selectedAudiencePeers.any { it.isGroup }
                 val audienceLabel = selectedAudiencePeers.joinToString(", ") { it.displayName }
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = SnapYellow.copy(alpha = 0.92f),
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .padding(end = 8.dp)
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable(enabled = canPickAudience, onClick = onOpenAudiencePicker)
                         .testTag("camera_target_audience_banner")
                 ) {
@@ -734,10 +729,10 @@ private fun CameraLivePreview(
                 }
             } else if (canPickAudience) {
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = Color.Black.copy(alpha = 0.55f),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable(onClick = onOpenAudiencePicker)
                         .testTag("camera_audience_picker_button")
                 ) {
@@ -761,7 +756,7 @@ private fun CameraLivePreview(
                 }
             } else if (selectedFilter != PhotoFilter.ORIGINAL) {
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = Color.Black.copy(alpha = 0.55f)
                 ) {
                     Text(
@@ -979,11 +974,11 @@ private fun PhotoEditorView(
                     effectiveStreakCount(it, todayDay) > 0 || it.lastPeerSnapDay == todayDay
                 }
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = SnapYellow.copy(alpha = 0.94f),
                     modifier = Modifier
                         .padding(horizontal = 16.dp)
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable(enabled = canSendToPeer, onClick = onOpenAudiencePicker)
                         .testTag("editor_target_audience_banner")
                 ) {
@@ -1020,7 +1015,7 @@ private fun PhotoEditorView(
                 }
                 if (streakPeers.isNotEmpty()) {
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = Color.Black.copy(alpha = 0.62f)
                     ) {
                         Text(
@@ -1036,10 +1031,10 @@ private fun PhotoEditorView(
                 }
             } else if (canSendToPeer) {
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = Color.Black.copy(alpha = 0.55f),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable(onClick = onOpenAudiencePicker)
                         .testTag("editor_audience_picker_button")
                 ) {
@@ -1064,7 +1059,7 @@ private fun PhotoEditorView(
             }
             if (includeTimeSticker) {
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = Color.Black.copy(alpha = 0.55f)
                 ) {
                     Text(
@@ -1078,7 +1073,7 @@ private fun PhotoEditorView(
             }
             if (enableExternalFilters && includeWeatherSticker && !weatherText.isNullOrBlank()) {
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = Color.Black.copy(alpha = 0.55f)
                 ) {
                     Text(
@@ -1123,10 +1118,10 @@ private fun PhotoEditorView(
                         else -> "Météo ↻"
                     }
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = if (activeWeather) SnapYellow else Color.Black.copy(alpha = 0.55f),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable(onClick = onToggleWeatherSticker)
                     ) {
                         Row(
@@ -1151,10 +1146,10 @@ private fun PhotoEditorView(
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     color = if (includeTimeSticker) SnapYellow else Color.Black.copy(alpha = 0.55f),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable(onClick = onToggleTimeSticker)
                 ) {
                     Row(
@@ -1199,14 +1194,14 @@ private fun PhotoEditorView(
                     items(FilterService.availableLensStickers) { item ->
                         val isSel = selectedLensItem?.id == item.id
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             color = if (isSel) SnapYellow else Color.Black.copy(alpha = 0.55f),
                             border = BorderStroke(
                                 1.dp,
                                 if (isSel) SnapYellow else Color.White.copy(alpha = 0.25f)
                             ),
                             modifier = Modifier
-                                .clip(RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable { onSelectLensItem(item) }
                         ) {
                             Text(
@@ -1234,7 +1229,7 @@ private fun PhotoEditorView(
                     .fillMaxWidth()
                     .testTag("snap_caption_input"),
                 maxLines = 2,
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedContainerColor = Color.Black.copy(alpha = 0.6f),
                     unfocusedContainerColor = Color.Black.copy(alpha = 0.5f),
@@ -1257,7 +1252,7 @@ private fun PhotoEditorView(
                             .height(50.dp)
                             .minimumInteractiveComponentSize()
                             .testTag("snap_send_chat_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SnapBlue,
                             contentColor = Color.White
@@ -1280,7 +1275,7 @@ private fun PhotoEditorView(
                         .height(50.dp)
                         .minimumInteractiveComponentSize()
                         .testTag("snap_publish_feed_button"),
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(6.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SnapYellow,
                         contentColor = SnapYellowInk
@@ -1339,11 +1334,11 @@ internal fun AudiencePickerDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(6.dp),
                     color = if (draftIds.isEmpty()) SnapYellow.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable { draftIds = emptySet() }
                         .testTag("audience_option_all_friends")
                 ) {
@@ -1383,11 +1378,11 @@ internal fun AudiencePickerDialog(
                     val activeStreak = effectiveStreakCount(peer, todayDay)
                     val expiringStreak = isStreakExpiringSoon(peer, todayDay)
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(6.dp),
                         color = if (checked) SnapBlue.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable {
                                 draftIds = if (checked) draftIds - peer.peerId else draftIds + peer.peerId
                             }
@@ -1493,14 +1488,14 @@ private fun FilterCarousel(
         items(PhotoFilter.entries) { filter ->
             val isSelected = filter == selectedFilter
             Surface(
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 color = if (isSelected) Color.White else Color.Black.copy(alpha = 0.5f),
                 border = BorderStroke(
                     width = 1.dp,
                     color = if (isSelected) Color.White else Color.White.copy(alpha = 0.25f)
                 ),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(6.dp))
                     .clickable { onSelectFilter(filter) }
                     .testTag("filter_chip_${filter.id}")
             ) {

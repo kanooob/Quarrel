@@ -17,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
         ServerEntity::class,
         PostCommentEntity::class
     ],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 abstract class NexoDatabase : RoomDatabase() {
@@ -167,6 +167,13 @@ abstract class NexoDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE feed_posts ADD COLUMN commentsCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE feed_posts SET commentsCount = (SELECT COUNT(*) FROM post_comments WHERE post_comments.postId = feed_posts.id)")
+            }
+        }
+
         fun getInstance(context: Context, dbName: String = "nexo_p2p.db"): NexoDatabase {
             val safeName = dbName.trim().ifBlank { "nexo_p2p.db" }
             return instances[safeName] ?: synchronized(this) {
@@ -186,7 +193,8 @@ abstract class NexoDatabase : RoomDatabase() {
                         MIGRATION_8_9,
                         MIGRATION_9_10,
                         MIGRATION_10_11,
-                        MIGRATION_11_12
+                        MIGRATION_11_12,
+                        MIGRATION_12_13
                     )
                     .build()
                     .also { instances[safeName] = it }

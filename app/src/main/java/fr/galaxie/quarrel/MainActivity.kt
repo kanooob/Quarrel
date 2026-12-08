@@ -97,10 +97,11 @@ object NexoRoutes {
     const val FEED = "feed"
     const val CAMERA = "camera"
     const val MAP = "map"
-    const val SETTINGS = "settings"
+    const val SETTINGS = "settings?menu={menu}"
     const val PROFILE = "profile"
     const val CHAT_DETAIL = "chat_detail/{peerId}"
     const val PEER_PROFILE = "peer_profile/{peerId}"
+    fun settings(subMenu: String = "HUB") = "settings?menu=$subMenu"
     fun chatDetail(peerId: String) = "chat_detail/$peerId"
     fun peerProfile(peerId: String) = "peer_profile/$peerId"
 }
@@ -320,12 +321,15 @@ fun NexoAppRoot(
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
     val peers by viewModel.peers.collectAsStateWithLifecycle()
+    val isPeersLoaded by viewModel.isPeersLoaded.collectAsStateWithLifecycle()
     val blockedPeers by viewModel.blockedPeers.collectAsStateWithLifecycle()
     val pendingServerPeers by viewModel.pendingServerPeers.collectAsStateWithLifecycle()
     val servers by viewModel.servers.collectAsStateWithLifecycle()
     val feedPosts by viewModel.feedPosts.collectAsStateWithLifecycle()
+    val isFeedLoaded by viewModel.isFeedLoaded.collectAsStateWithLifecycle()
     val feedComments by viewModel.feedComments.collectAsStateWithLifecycle()
-    val allMessages by viewModel.allMessages.collectAsStateWithLifecycle()
+    val latestMessages by viewModel.latestMessages.collectAsStateWithLifecycle()
+    val isMessagesLoaded by viewModel.isMessagesLoaded.collectAsStateWithLifecycle()
     val p2pStatus by viewModel.p2pStatus.collectAsStateWithLifecycle()
     val federationSyncState by viewModel.federationSyncState.collectAsStateWithLifecycle()
     val discordSyncState by viewModel.discordSyncState.collectAsStateWithLifecycle()
@@ -574,7 +578,9 @@ fun NexoAppRoot(
                                         peers = peers,
                                         pendingServerPeers = pendingServerPeers,
                                         servers = servers,
-                                        allMessages = allMessages,
+                                        latestMessages = latestMessages,
+                                        isPeersLoaded = isPeersLoaded,
+                                        isMessagesLoaded = isMessagesLoaded,
                                         p2pStatus = p2pStatus,
                                         isFederationSyncing = federationSyncState.isSyncing,
                                         federationMessage = if (servers.any { it.enabled }) federationSyncState.summaryMessage else null,
@@ -593,21 +599,18 @@ fun NexoAppRoot(
                                         },
                                         onOpenPeerProfile = { peer ->
                                             navController.navigate(NexoRoutes.peerProfile(peer.peerId))
-                                        },
-                                        onAcceptPendingRequest = { viewModel.acceptPendingRequest(it) },
-                                        onDismissPendingRequest = { viewModel.dismissPendingRequest(it) },
-                                        onApproveServerPeer = { viewModel.approveServerPeer(it) },
-                                        onRejectServerPeer = { viewModel.removePeer(it) }
+                                        }
                                     )
 
                                     NexoRoutes.FEED -> FeedScreen(
                                         identity = currentIdentity,
                                         isSelfOnline = isSelfOnline,
                                         peers = peers,
-                                        pendingServerPeers = pendingServerPeers,
                                         servers = servers,
                                         posts = feedPosts,
                                         commentsByPost = feedComments,
+                                        isPeersLoaded = isPeersLoaded,
+                                        isFeedLoaded = isFeedLoaded,
                                         p2pStatus = p2pStatus,
                                         federationSyncState = federationSyncState,
                                         pendingOutboxCount = pendingOutboxCount,
@@ -620,12 +623,6 @@ fun NexoAppRoot(
                                             cameraTargetPeerId = null
                                             selectMainTab(NexoRoutes.CAMERA)
                                         },
-                                        onPublishTextPost = { text, targetAudiencePeerIds ->
-                                            viewModel.publishTextPost(text, targetAudiencePeerIds)
-                                        },
-                                        onPublishGalleryPhotoPost = { jpegBytes, caption, targetAudiencePeerIds ->
-                                            viewModel.publishGalleryPhotoPost(jpegBytes, caption, targetAudiencePeerIds)
-                                        },
                                         onToggleLike = { viewModel.toggleLike(it) },
                                         onAddComment = { postId, text ->
                                             viewModel.addCommentToPost(postId, text)
@@ -635,11 +632,6 @@ fun NexoAppRoot(
                                         },
                                         onEditPost = { postId, newCaption -> viewModel.editPost(postId, newCaption) },
                                         onDeletePost = { viewModel.deletePost(it) },
-                                        onReplyToPost = { post, peer ->
-                                            viewModel.openReplyFromFeedPost(post, peer) { targetPeerId ->
-                                                navController.navigate(NexoRoutes.chatDetail(targetPeerId))
-                                            }
-                                        },
                                         onOpenPeerProfile = { peer ->
                                             navController.navigate(NexoRoutes.peerProfile(peer.peerId))
                                         },
@@ -650,10 +642,6 @@ fun NexoAppRoot(
                                             viewModel.startCall(peer)
                                         },
                                         onBlockPeer = { viewModel.blockPeer(it) },
-                                        onAcceptPendingRequest = { viewModel.acceptPendingRequest(it) },
-                                        onDismissPendingRequest = { viewModel.dismissPendingRequest(it) },
-                                        onApproveServerPeer = { viewModel.approveServerPeer(it) },
-                                        onRejectServerPeer = { viewModel.removePeer(it) },
                                         onMarkFeedSeen = { ts -> viewModel.markFeedSeenUpTo(ts) },
                                         onShowFeedback = { msg -> viewModel.showFeedback(msg) }
                                     )
@@ -717,7 +705,7 @@ fun NexoAppRoot(
                                             navController.navigate(NexoRoutes.peerProfile(peer.peerId))
                                         },
                                         onOpenSettings = {
-                                            navController.navigate(NexoRoutes.SETTINGS)
+                                            navController.navigate(NexoRoutes.settings())
                                         },
                                         onShowFeedback = { viewModel.showFeedback(it) }
                                     )
@@ -730,15 +718,27 @@ fun NexoAppRoot(
                                 identity = currentIdentity,
                                 isSelfOnline = isSelfOnline,
                                 onBack = { navController.popBackStack() },
-                                onOpenSettings = { navController.navigate(NexoRoutes.SETTINGS) },
+                                onOpenSettings = { navController.navigate(NexoRoutes.settings("HUB")) },
+                                onOpenEditIdentity = { navController.navigate(NexoRoutes.settings("IDENTITE")) },
+                                onOpenActivitySettings = { navController.navigate(NexoRoutes.settings("PROFIL")) },
                                 onShowFeedback = { viewModel.showFeedback(it) }
                             )
                         }
 
-                        composable(NexoRoutes.SETTINGS) {
+                        composable(
+                            route = NexoRoutes.SETTINGS,
+                            arguments = listOf(
+                                navArgument("menu") {
+                                    type = NavType.StringType
+                                    defaultValue = "HUB"
+                                }
+                            )
+                        ) { entry ->
+                            val initialSubMenuName = entry.arguments?.getString("menu") ?: "HUB"
                             ServersScreen(
                                 identity = currentIdentity,
                                 isSelfOnline = isSelfOnline,
+                                initialSubMenuName = initialSubMenuName,
                                 savedAccounts = savedAccounts,
                                 servers = servers,
                                 approvedPeers = peers,
@@ -960,6 +960,7 @@ fun NexoAppRoot(
             compactCode = viewModel.buildMyCompactCode(),
             handleSearchState = handleSearchState,
             approvedFriends = peers,
+            pendingServerPeers = pendingServerPeers,
             onSearchByHandle = { viewModel.searchFriendsByHandle(it) },
             onClearHandleSearch = { viewModel.clearHandleSearch() },
             onAddNostrContact = { pubHex, name, handle ->
@@ -973,6 +974,10 @@ fun NexoAppRoot(
             },
             onUpdateDisplayName = { viewModel.updateDisplayName(it) },
             onAddPeerFromInput = { raw, nickname -> viewModel.addPeerFromRawInput(raw, nickname) },
+            onApproveServerPeer = { viewModel.approveServerPeer(it) },
+            onRejectServerPeer = { viewModel.removePeer(it) },
+            onAcceptPendingRequest = { viewModel.acceptPendingRequest(it) },
+            onDismissPendingRequest = { viewModel.dismissPendingRequest(it) },
             onDismiss = { showQrConnectSheet = false }
         )
     }

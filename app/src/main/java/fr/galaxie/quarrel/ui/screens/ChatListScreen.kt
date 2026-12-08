@@ -1,6 +1,8 @@
 package fr.galaxie.quarrel.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -70,7 +73,6 @@ import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.data.repository.NexoRepository
 import fr.galaxie.quarrel.federation.DiscordClient
 import fr.galaxie.quarrel.p2p.P2pStatus
-import fr.galaxie.quarrel.p2p.PeerInvitePayload
 import fr.galaxie.quarrel.ui.components.ActivityCustomIcon
 import fr.galaxie.quarrel.ui.components.DiscreetServerStatusBadge
 import fr.galaxie.quarrel.ui.components.PeerAvatar
@@ -95,7 +97,9 @@ fun ChatListScreen(
     peers: List<PeerEntity>,
     pendingServerPeers: List<PeerEntity>,
     servers: List<ServerEntity>,
-    allMessages: List<ChatMessageEntity>,
+    latestMessages: List<ChatMessageEntity>,
+    isPeersLoaded: Boolean = true,
+    isMessagesLoaded: Boolean = true,
     p2pStatus: P2pStatus,
     federationMessage: String?,
     pendingOutboxCount: Int,
@@ -105,10 +109,6 @@ fun ChatListScreen(
     onQuickCameraForPeer: ((PeerEntity) -> Unit)? = null,
     onSelectPeer: (String) -> Unit,
     onOpenPeerProfile: (PeerEntity) -> Unit,
-    onAcceptPendingRequest: (PeerInvitePayload) -> Unit,
-    onDismissPendingRequest: (String) -> Unit,
-    onApproveServerPeer: (String) -> Unit,
-    onRejectServerPeer: (String) -> Unit,
     modifier: Modifier = Modifier,
     isFederationSyncing: Boolean = false
 ) {
@@ -116,6 +116,8 @@ fun ChatListScreen(
     var manualRefreshPending by remember { mutableStateOf(false) }
     val isSyncing = p2pStatus.isSyncing || isFederationSyncing
     val isRefreshing = manualRefreshPending
+    val pendingRequestsCount = pendingServerPeers.size + p2pStatus.pendingPeerRequests.size
+    val showStartupSkeleton = (!isPeersLoaded || !isMessagesLoaded) && peers.isEmpty()
 
     LaunchedEffect(manualRefreshPending, isSyncing) {
         if (manualRefreshPending && !isSyncing) {
@@ -124,8 +126,8 @@ fun ChatListScreen(
         }
     }
 
-    val latestByPeer = remember(allMessages) {
-        allMessages.groupBy { it.peerId }.mapValues { (_, list) -> list.maxByOrNull { it.timestamp } }
+    val latestByPeer = remember(latestMessages) {
+        latestMessages.associateBy { it.peerId }
     }
 
     val filteredPeers = remember(peers, searchQuery, latestByPeer) {
@@ -175,7 +177,7 @@ fun ChatListScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(4.dp))
                                 .clickable(onClick = onOpenProfile)
                                 .minimumInteractiveComponentSize()
                                 .padding(horizontal = 2.dp, vertical = 2.dp)
@@ -251,28 +253,48 @@ fun ChatListScreen(
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             DiscreetServerStatusBadge(
                                 servers = servers,
                                 isSyncing = isSyncing,
                                 onSyncNow = onSyncNow
                             )
-                            IconButton(
-                                onClick = onOpenQrConnect,
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("chat_add_peer_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.PersonAdd,
-                                    contentDescription = "Ajouter un ami",
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(19.dp)
-                                )
+                            Box {
+                                IconButton(
+                                    onClick = onOpenQrConnect,
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("chat_add_peer_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PersonAdd,
+                                        contentDescription = "Ajouter un ami",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                                if (pendingRequestsCount > 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(3.dp),
+                                        color = SnapYellow,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .testTag("chat_pending_requests_badge")
+                                    ) {
+                                        Text(
+                                            text = "$pendingRequestsCount",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = SnapYellowInk,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -281,8 +303,9 @@ fun ChatListScreen(
                 if (peers.isNotEmpty()) {
                     item(key = "chat_search") {
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(4.dp),
                             color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 2.dp)
@@ -343,45 +366,28 @@ fun ChatListScreen(
                     }
                 }
 
-                items(
-                    items = pendingServerPeers,
-                    key = { "chat_srv_req_${it.peerId}" }
-                ) { pending ->
-                    PendingServerFriendBanner(
-                        peer = pending,
-                        onApprove = { onApproveServerPeer(pending.peerId) },
-                        onReject = { onRejectServerPeer(pending.peerId) }
-                    )
-                }
-
-                items(
-                    items = p2pStatus.pendingPeerRequests,
-                    key = { "chat_req_${it.peerId}" }
-                ) { req ->
-                    PendingPeerRequestBanner(
-                        request = req,
-                        onAccept = { onAcceptPendingRequest(req) },
-                        onDismiss = { onDismissPendingRequest(req.peerId) }
-                    )
-                }
-
-                if (peers.isEmpty()) {
+                if (showStartupSkeleton) {
+                    items(count = 6, key = { "chat_skeleton_$it" }) {
+                        ChatPeerSkeletonRow()
+                    }
+                } else if (peers.isEmpty()) {
                     item(key = "empty_chat") {
                         Card(
-                            shape = RoundedCornerShape(26.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                            shape = RoundedCornerShape(6.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(22.dp),
+                                    .padding(20.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(56.dp)
-                                        .clip(CircleShape)
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(4.dp))
                                         .background(SnapYellow.copy(alpha = 0.14f)),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -389,7 +395,7 @@ fun ChatListScreen(
                                         imageVector = Icons.AutoMirrored.Filled.Chat,
                                         contentDescription = null,
                                         tint = SnapYellow,
-                                        modifier = Modifier.size(26.dp)
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 }
                                 Text(
@@ -409,9 +415,9 @@ fun ChatListScreen(
                                     onClick = onOpenQrConnect,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(50.dp)
+                                        .height(48.dp)
                                         .minimumInteractiveComponentSize(),
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(4.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = SnapYellow)
                                 ) {
                                     Text(
@@ -474,11 +480,12 @@ private fun ChatPeerRowCard(
     val expiringStreak = isStreakExpiringSoon(peer, todayDay)
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(4.dp),
         color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
             .testTag("chat_peer_row_${peer.peerId}")
     ) {
@@ -618,7 +625,7 @@ private fun ChatPeerRowCard(
             when {
                 isUnreadPhoto -> {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(4.dp),
                         color = SnapPink.copy(alpha = 0.16f),
                         modifier = Modifier.testTag("unseen_photo_indicator_${peer.peerId}")
                     ) {
@@ -644,7 +651,7 @@ private fun ChatPeerRowCard(
                 }
                 hasUnread -> {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(4.dp),
                         color = SnapBlue.copy(alpha = 0.18f),
                         modifier = Modifier.testTag("unread_msg_indicator_${peer.peerId}")
                     ) {
@@ -662,7 +669,7 @@ private fun ChatPeerRowCard(
                         onClick = onQuickCamera,
                         modifier = Modifier
                             .size(36.dp)
-                            .clip(CircleShape)
+                            .clip(RoundedCornerShape(4.dp))
                             .background(
                                 if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
                                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
@@ -678,6 +685,53 @@ private fun ChatPeerRowCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatPeerSkeletonRow() {
+    val blockColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("chat_skeleton_row")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(blockColor)
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.45f)
+                        .height(13.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(blockColor)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.30f)
+                        .height(10.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(blockColor.copy(alpha = 0.45f))
+                )
             }
         }
     }

@@ -169,6 +169,20 @@ interface ChatMessageDao {
     )
     fun observeAllMessages(): Flow<List<ChatMessageEntity>>
 
+    @Query(
+        """
+        SELECT m.* FROM chat_messages m
+        INNER JOIN (
+            SELECT peerId, MAX(timestamp) AS maxTs
+            FROM chat_messages
+            WHERE peerId IN (SELECT peerId FROM peers WHERE isApproved = 1 AND isBlocked = 0)
+            GROUP BY peerId
+        ) latest ON m.peerId = latest.peerId AND m.timestamp = latest.maxTs
+        ORDER BY m.timestamp DESC
+        """
+    )
+    fun observeLatestMessagesPerPeer(): Flow<List<ChatMessageEntity>>
+
     @Query("SELECT * FROM chat_messages WHERE id = :messageId LIMIT 1")
     suspend fun getMessageById(messageId: String): ChatMessageEntity?
 
@@ -240,6 +254,7 @@ interface FeedPostDao {
             )
         )
         ORDER BY timestamp DESC
+        LIMIT 200
         """
     )
     fun observeApprovedFriendsFeed(myPeerId: String, myNostrPubHex: String): Flow<List<FeedPostEntity>>
@@ -264,6 +279,9 @@ interface FeedPostDao {
 
     @Query("UPDATE feed_posts SET isLikedByMe = :liked, likesCount = :count, likedByJson = :likedByJson WHERE id = :postId")
     suspend fun updateLikeState(postId: String, liked: Boolean, count: Int, likedByJson: String)
+
+    @Query("UPDATE feed_posts SET commentsCount = :count WHERE id = :postId")
+    suspend fun updateCommentsCount(postId: String, count: Int)
 
     @Query("UPDATE feed_posts SET authorName = :authorName, authorAvatarUrl = :avatarUrl WHERE LOWER(authorNostrPubHex) = LOWER(:pubHex)")
     suspend fun updateNostrAuthorProfile(pubHex: String, authorName: String, avatarUrl: String?)
@@ -354,6 +372,9 @@ interface PostCommentDao {
 
     @Query("SELECT * FROM post_comments WHERE postId = :postId ORDER BY timestamp ASC")
     suspend fun getCommentsForPost(postId: String): List<PostCommentEntity>
+
+    @Query("SELECT COUNT(*) FROM post_comments WHERE postId = :postId")
+    suspend fun getCommentCountForPost(postId: String): Int
 
     @Query("SELECT * FROM post_comments WHERE id = :commentId LIMIT 1")
     suspend fun getCommentById(commentId: String): PostCommentEntity?

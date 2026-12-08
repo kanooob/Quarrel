@@ -2,23 +2,18 @@ package fr.galaxie.quarrel.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,10 +34,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Block
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -53,8 +46,6 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PersonAdd
-import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material3.AlertDialog
@@ -90,7 +81,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -106,17 +96,13 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import fr.galaxie.quarrel.R
-import fr.galaxie.quarrel.camera.PhotoFilter
-import fr.galaxie.quarrel.camera.PhotoProcessor
 import fr.galaxie.quarrel.data.identity.LocalIdentity
 import fr.galaxie.quarrel.data.local.FeedPostEntity
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.PostCommentEntity
-import fr.galaxie.quarrel.data.local.PostSourceType
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.federation.FederationSyncState
 import fr.galaxie.quarrel.p2p.P2pStatus
-import fr.galaxie.quarrel.p2p.PeerInvitePayload
 import fr.galaxie.quarrel.ui.components.ActivityStatusPill
 import fr.galaxie.quarrel.ui.components.DiscreetServerStatusBadge
 import fr.galaxie.quarrel.ui.components.PeerAvatar
@@ -126,11 +112,9 @@ import fr.galaxie.quarrel.ui.theme.SnapPink
 import fr.galaxie.quarrel.ui.theme.SnapYellow
 import fr.galaxie.quarrel.ui.theme.SnapYellowInk
 import fr.galaxie.quarrel.ui.theme.WarmCoral
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
 
@@ -204,16 +188,17 @@ fun partitionFeedPosts(
     return unseen to seen
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FeedScreen(
     identity: LocalIdentity?,
     isSelfOnline: Boolean,
     peers: List<PeerEntity>,
-    pendingServerPeers: List<PeerEntity>,
     servers: List<ServerEntity>,
     posts: List<FeedPostEntity>,
     commentsByPost: Map<String, List<PostCommentEntity>> = emptyMap(),
+    isPeersLoaded: Boolean = true,
+    isFeedLoaded: Boolean = true,
     p2pStatus: P2pStatus,
     federationSyncState: FederationSyncState,
     pendingOutboxCount: Int,
@@ -221,22 +206,15 @@ fun FeedScreen(
     onOpenQrConnect: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenCameraTab: () -> Unit,
-    onPublishTextPost: (String, List<String>) -> Unit,
-    onPublishGalleryPhotoPost: (ByteArray, String, List<String>) -> Unit = { _, _, _ -> },
     onToggleLike: (String) -> Unit,
     onAddComment: (String, String) -> Unit = { _, _ -> },
     onDeleteComment: (String, String) -> Unit = { _, _ -> },
     onEditPost: (String, String) -> Unit,
     onDeletePost: (String) -> Unit,
-    onReplyToPost: (FeedPostEntity, PeerEntity?) -> Unit,
     onOpenPeerProfile: (PeerEntity) -> Unit,
     onOpenChat: ((String) -> Unit)? = null,
     onStartCall: ((PeerEntity) -> Unit)? = null,
     onBlockPeer: (String) -> Unit = {},
-    onAcceptPendingRequest: (PeerInvitePayload) -> Unit,
-    onDismissPendingRequest: (String) -> Unit,
-    onApproveServerPeer: (String) -> Unit,
-    onRejectServerPeer: (String) -> Unit,
     onMarkFeedSeen: (Long) -> Unit = {},
     onShowFeedback: (String) -> Unit = {},
     modifier: Modifier = Modifier
@@ -245,51 +223,18 @@ fun FeedScreen(
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
-    var draftText by remember { mutableStateOf("") }
-    var pendingImageBytes by remember { mutableStateOf<ByteArray?>(null) }
-    val pendingImageBitmap = remember(pendingImageBytes) {
-        pendingImageBytes?.let { bytes ->
-            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
-        }
-    }
     var zoomedImageModel by remember { mutableStateOf<Any?>(null) }
     var postToEdit by remember { mutableStateOf<FeedPostEntity?>(null) }
     var postToDeleteId by remember { mutableStateOf<String?>(null) }
     var activeCommentsPostId by remember { mutableStateOf<String?>(null) }
     var peerToBlock by remember { mutableStateOf<PeerEntity?>(null) }
-    var pendingServerPeerToReject by remember { mutableStateOf<PeerEntity?>(null) }
-    var pendingP2pPeerToDismiss by remember { mutableStateOf<PeerInvitePayload?>(null) }
     var manualRefreshPending by remember { mutableStateOf(false) }
-    var showComposerAudienceDialog by remember { mutableStateOf(false) }
-    var selectedAudiencePeerIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf(FeedFilter.ALL) }
     var selectedFriendId by remember { mutableStateOf<String?>(null) }
     var pendingCallFriend by remember { mutableStateOf<PeerEntity?>(null) }
-
-    val galleryPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val jpegBytes = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let { raw ->
-                            val scaled = PhotoProcessor.rotateAndScaleBitmap(raw, 0f, false, 1280)
-                            PhotoProcessor.applyFilterAndEncodeJpeg(scaled, PhotoFilter.ORIGINAL, false)
-                        }
-                    }
-                }
-                if (jpegBytes != null) {
-                    pendingImageBytes = jpegBytes
-                } else {
-                    onShowFeedback("Impossible de charger cette image.")
-                }
-            }
-        }
-    }
 
     val callMicLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -303,11 +248,12 @@ fun FeedScreen(
         }
     }
 
-    val selectedAudiencePeers = remember(peers, selectedAudiencePeerIds) {
-        peers.filter { it.peerId in selectedAudiencePeerIds }
-    }
-
     val storyFriends = remember(peers) { peers.filter { !it.isGroup } }
+    val friendsCount = storyFriends.size
+    val onlineFriendsCount = remember(storyFriends) { storyFriends.count { it.isOnline } }
+    val showStorySkeleton = !isPeersLoaded && storyFriends.isEmpty()
+    val showFeedSkeleton = !isFeedLoaded && posts.isEmpty()
+
     val selectedFriend = remember(storyFriends, selectedFriendId) {
         storyFriends.find { it.peerId == selectedFriendId }
     }
@@ -340,19 +286,15 @@ fun FeedScreen(
     }
     val headerItemCount = remember(
         showSearchBar,
-        storyFriends.size,
+        storyFriends.isNotEmpty(),
+        showStorySkeleton,
         selectedFriend != null,
-        pendingServerPeers.size,
-        p2pStatus.pendingPeerRequests.size,
         posts.isNotEmpty()
     ) {
         1 +
             (if (showSearchBar) 1 else 0) +
-            (if (storyFriends.isNotEmpty()) 1 else 0) +
+            (if (storyFriends.isNotEmpty() || showStorySkeleton) 1 else 0) +
             (if (selectedFriend != null) 1 else 0) +
-            pendingServerPeers.size +
-            p2pStatus.pendingPeerRequests.size +
-            1 +
             (if (posts.isNotEmpty()) 1 else 0)
     }
     val listState = rememberLazyListState()
@@ -459,8 +401,13 @@ fun FeedScreen(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = if (peers.isEmpty()) "Moments entre amis"
-                                else "${peers.count { !it.isGroup }} ami(s) • Moments entre amis",
+                                text = buildString {
+                                    append(friendsCount)
+                                    append(if (friendsCount <= 1) " ami" else " amis")
+                                    append(" • ")
+                                    append(onlineFriendsCount)
+                                    append(" en ligne")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -470,7 +417,7 @@ fun FeedScreen(
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         DiscreetServerStatusBadge(
                             servers = servers,
@@ -488,10 +435,15 @@ fun FeedScreen(
                             },
                             modifier = Modifier
                                 .size(44.dp)
-                                .clip(CircleShape)
+                                .clip(RoundedCornerShape(4.dp))
                                 .background(
                                     if (showSearchBar) SnapYellow.copy(alpha = 0.22f)
                                     else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .border(
+                                    1.dp,
+                                    if (showSearchBar) SnapYellow else MaterialTheme.colorScheme.outline,
+                                    RoundedCornerShape(4.dp)
                                 )
                                 .minimumInteractiveComponentSize()
                                 .testTag("feed_search_toggle_button")
@@ -500,22 +452,6 @@ fun FeedScreen(
                                 imageVector = if (showSearchBar) Icons.Filled.Close else Icons.Filled.Search,
                                 contentDescription = if (showSearchBar) "Fermer la recherche" else "Rechercher",
                                 tint = if (showSearchBar) SnapYellow else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = onOpenQrConnect,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .minimumInteractiveComponentSize()
-                                .testTag("feed_add_peer_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.PersonAdd,
-                                contentDescription = "Ajouter un ami",
-                                tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -528,7 +464,7 @@ fun FeedScreen(
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Rechercher un moment ou un ami…") },
+                        placeholder = { Text("Rechercher un post ou un ami…") },
                         singleLine = true,
                         leadingIcon = {
                             Icon(
@@ -550,12 +486,12 @@ fun FeedScreen(
                                 }
                             }
                         },
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(4.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = MaterialTheme.colorScheme.surface,
                             unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                             focusedBorderColor = SnapYellow,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.surfaceVariant
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -564,58 +500,103 @@ fun FeedScreen(
                 }
             }
 
-            if (storyFriends.isNotEmpty()) {
-                item(key = "friends_story_strip") {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(storyFriends, key = { "story_${it.peerId}" }) { friend ->
-                            val isSelected = selectedFriendId == friend.peerId
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .widthIn(min = 72.dp, max = 104.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .let { m ->
-                                        if (isSelected) {
-                                            m.background(SnapYellow.copy(alpha = 0.14f))
-                                                .border(1.5.dp, SnapYellow, RoundedCornerShape(14.dp))
-                                        } else m
-                                    }
-                                    .clickable {
-                                        selectedFriendId = if (isSelected) null else friend.peerId
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 6.dp)
-                                    .testTag("story_ring_peer_${friend.peerId}")
-                            ) {
-                                PeerAvatar(
-                                    name = friend.displayName,
-                                    peerId = friend.peerId,
-                                    size = 56.dp,
-                                    isOnline = friend.isOnline,
-                                    presenceStatus = if (friend.isOnline) "online" else "offline",
-                                    avatarPath = friend.avatarPath
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = friend.displayName.substringBefore(" "),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                    color = if (isSelected) SnapYellow else MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (showActivity && friend.activityType.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    ActivityStatusPill(
-                                        activityType = friend.activityType,
-                                        activityDetail = friend.activityDetail,
-                                        compact = true
+            if (showStorySkeleton) {
+                item(key = "friends_story_skeleton") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(count = 5, key = { "story_skel_$it" }) {
+                                val skelColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .widthIn(min = 72.dp, max = 96.dp)
+                                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(CircleShape)
+                                            .background(skelColor)
                                     )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .width(44.dp)
+                                            .height(10.dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(skelColor)
+                                    )
+                                    Spacer(modifier = Modifier.height(25.dp))
                                 }
                             }
                         }
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+            } else if (storyFriends.isNotEmpty()) {
+                item(key = "friends_story_strip") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(storyFriends, key = { "story_${it.peerId}" }) { friend ->
+                                val isSelected = selectedFriendId == friend.peerId
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .widthIn(min = 72.dp, max = 104.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .let { m ->
+                                            if (isSelected) {
+                                                m.background(SnapYellow.copy(alpha = 0.14f))
+                                                    .border(1.dp, SnapYellow, RoundedCornerShape(4.dp))
+                                            } else m
+                                        }
+                                        .clickable {
+                                            selectedFriendId = if (isSelected) null else friend.peerId
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                                        .testTag("story_ring_peer_${friend.peerId}")
+                                ) {
+                                    PeerAvatar(
+                                        name = friend.displayName,
+                                        peerId = friend.peerId,
+                                        size = 56.dp,
+                                        isOnline = friend.isOnline,
+                                        presenceStatus = if (friend.isOnline) "online" else "offline",
+                                        avatarPath = friend.avatarPath
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = friend.displayName.substringBefore(" "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (isSelected) SnapYellow else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 3.dp)
+                                            .height(22.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (showActivity && friend.activityType.isNotBlank()) {
+                                            ActivityStatusPill(
+                                                activityType = friend.activityType,
+                                                activityDetail = friend.activityDetail,
+                                                compact = true
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
             }
@@ -653,262 +634,6 @@ fun FeedScreen(
                 }
             }
 
-            items(
-                items = pendingServerPeers,
-                key = { "srv_req_${it.peerId}" }
-            ) { pendingPeer ->
-                PendingServerFriendBanner(
-                    peer = pendingPeer,
-                    onApprove = { onApproveServerPeer(pendingPeer.peerId) },
-                    onReject = { pendingServerPeerToReject = pendingPeer }
-                )
-            }
-
-            items(
-                items = p2pStatus.pendingPeerRequests,
-                key = { "req_${it.peerId}" }
-            ) { req ->
-                PendingPeerRequestBanner(
-                    request = req,
-                    onAccept = { onAcceptPendingRequest(req) },
-                    onDismiss = { pendingP2pPeerToDismiss = req }
-                )
-            }
-
-            item(key = "composer") {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surface
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            PeerAvatar(
-                                name = identity?.displayName ?: "Moi",
-                                peerId = identity?.peerId ?: "me",
-                                size = 38.dp,
-                                isOnline = isSelfOnline,
-                                presenceStatus = if (isSelfOnline) "online" else "offline",
-                                avatarPath = identity?.avatarPath,
-                                onClick = onOpenProfile
-                            )
-                            OutlinedTextField(
-                                value = draftText,
-                                onValueChange = { if (it.length <= 280) draftText = it },
-                                placeholder = {
-                                    Text(
-                                        if (pendingImageBytes != null) "Ajouter une légende à cette photo…"
-                                        else "Partager un moment avec tes amis…",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("tweet_composer_input"),
-                                maxLines = 3,
-                                shape = RoundedCornerShape(20.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                    focusedBorderColor = SnapYellow.copy(alpha = 0.7f),
-                                    unfocusedBorderColor = Color.Transparent
-                                )
-                            )
-                        }
-
-                        if (pendingImageBitmap != null) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 220.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Image(
-                                    bitmap = pendingImageBitmap,
-                                    contentDescription = "Aperçu de la photo sélectionnée",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 140.dp, max = 220.dp)
-                                )
-                                IconButton(
-                                    onClick = { pendingImageBytes = null },
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(6.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.65f))
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("composer_remove_image_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = "Retirer l'image",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FlowRow(
-                                modifier = Modifier.weight(1f),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = SnapBlue.copy(alpha = 0.16f),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable(onClick = onOpenCameraTab)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("composer_camera_button")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.CameraAlt,
-                                            contentDescription = "Prendre une photo",
-                                            tint = SnapBlue,
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        Text(
-                                            text = "Photo",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = SnapBlue
-                                        )
-                                    }
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = SnapPink.copy(alpha = 0.14f),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable {
-                                            galleryPicker.launch(
-                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                            )
-                                        }
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("composer_gallery_button")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.PhotoLibrary,
-                                            contentDescription = "Choisir depuis la galerie",
-                                            tint = SnapPink,
-                                            modifier = Modifier.size(17.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(5.dp))
-                                        Text(
-                                            text = "Galerie",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = SnapPink
-                                        )
-                                    }
-                                }
-                                if (peers.isNotEmpty()) {
-                                    val audienceText = if (selectedAudiencePeers.isEmpty()) {
-                                        "Tous ▾"
-                                    } else {
-                                        "${selectedAudiencePeers.joinToString(", ") { it.displayName }} ▾"
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = if (selectedAudiencePeers.isNotEmpty()) {
-                                            SnapYellow.copy(alpha = 0.22f)
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
-                                        },
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(50))
-                                            .clickable { showComposerAudienceDialog = true }
-                                            .minimumInteractiveComponentSize()
-                                            .testTag("feed_composer_audience_button")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Group,
-                                                contentDescription = "Destinataires du post",
-                                                tint = if (selectedAudiencePeers.isNotEmpty()) SnapYellow else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            Text(
-                                                text = audienceText,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (selectedAudiencePeers.isNotEmpty()) SnapYellow else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            Button(
-                                onClick = {
-                                    val attachedBytes = pendingImageBytes
-                                    val targets = selectedAudiencePeerIds.toList()
-                                    if (attachedBytes != null) {
-                                        onPublishGalleryPhotoPost(attachedBytes, draftText, targets)
-                                    } else {
-                                        onPublishTextPost(draftText, targets)
-                                    }
-                                    draftText = ""
-                                    pendingImageBytes = null
-                                    selectedAudiencePeerIds = emptySet()
-                                    onMarkFeedSeen(System.currentTimeMillis())
-                                },
-                                enabled = draftText.isNotBlank() || pendingImageBytes != null,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("publish_tweet_button"),
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = SnapYellow,
-                                    contentColor = SnapYellowInk
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Publier",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Publier", fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-            }
-
             if (posts.isNotEmpty()) {
                 item(key = "filter_chips_bar") {
                     LazyRow(
@@ -920,6 +645,7 @@ fun FeedScreen(
                             FilterChip(
                                 selected = selected,
                                 onClick = { selectedFilter = filter },
+                                shape = RoundedCornerShape(4.dp),
                                 label = {
                                     Text(
                                         text = filter.label,
@@ -927,13 +653,14 @@ fun FeedScreen(
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SnapYellow.copy(alpha = 0.22f),
+                                    selectedContainerColor = SnapYellow.copy(alpha = 0.20f),
                                     selectedLabelColor = SnapYellow
                                 ),
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true,
                                     selected = selected,
-                                    selectedBorderColor = SnapYellow.copy(alpha = 0.65f)
+                                    borderColor = MaterialTheme.colorScheme.outline,
+                                    selectedBorderColor = SnapYellow
                                 ),
                                 modifier = Modifier.testTag("feed_filter_chip_${filter.name.lowercase()}")
                             )
@@ -942,7 +669,11 @@ fun FeedScreen(
                 }
             }
 
-            if (posts.isEmpty()) {
+            if (showFeedSkeleton) {
+                items(count = 3, key = { "feed_skeleton_$it" }) {
+                    FeedPostSkeletonCard()
+                }
+            } else if (posts.isEmpty()) {
                 item(key = "empty_feed") {
                     EmptyFeedCard(
                         onOpenQrConnect = onOpenQrConnect,
@@ -979,7 +710,7 @@ fun FeedScreen(
                             allPeers = peers,
                             myIdentity = identity,
                             myAvatarPath = identity?.avatarPath,
-                            commentsCount = commentsByPost[post.id]?.size ?: 0,
+                            commentsCount = maxOf(post.commentsCount, commentsByPost[post.id]?.size ?: 0),
                             onToggleLike = { onToggleLike(post.id) },
                             onOpenComments = { activeCommentsPostId = post.id },
                             onCopyText = {
@@ -993,11 +724,6 @@ fun FeedScreen(
                                     onOpenProfile()
                                 } else if (peer != null) {
                                     onOpenPeerProfile(peer)
-                                }
-                            },
-                            onReplyWithPost = {
-                                if (!isMine) {
-                                    onReplyToPost(post, peer)
                                 }
                             },
                             onOpenPeerProfile = {
@@ -1034,7 +760,7 @@ fun FeedScreen(
                         allPeers = peers,
                         myIdentity = identity,
                         myAvatarPath = identity?.avatarPath,
-                        commentsCount = commentsByPost[post.id]?.size ?: 0,
+                        commentsCount = maxOf(post.commentsCount, commentsByPost[post.id]?.size ?: 0),
                         onToggleLike = { onToggleLike(post.id) },
                         onOpenComments = { activeCommentsPostId = post.id },
                         onCopyText = {
@@ -1048,11 +774,6 @@ fun FeedScreen(
                                 onOpenProfile()
                             } else if (peer != null) {
                                 onOpenPeerProfile(peer)
-                            }
-                        },
-                        onReplyWithPost = {
-                            if (!isMine) {
-                                onReplyToPost(post, peer)
                             }
                         },
                         onOpenPeerProfile = {
@@ -1085,7 +806,7 @@ fun FeedScreen(
                                 color = SnapYellow.copy(alpha = 0.35f)
                             )
                             Surface(
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(4.dp),
                                 color = SnapYellow.copy(alpha = 0.14f),
                                 border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.45f))
                             ) {
@@ -1123,7 +844,7 @@ fun FeedScreen(
                         allPeers = peers,
                         myIdentity = identity,
                         myAvatarPath = identity?.avatarPath,
-                        commentsCount = commentsByPost[post.id]?.size ?: 0,
+                        commentsCount = maxOf(post.commentsCount, commentsByPost[post.id]?.size ?: 0),
                         onToggleLike = { onToggleLike(post.id) },
                         onOpenComments = { activeCommentsPostId = post.id },
                         onCopyText = {
@@ -1137,11 +858,6 @@ fun FeedScreen(
                                 onOpenProfile()
                             } else if (peer != null) {
                                 onOpenPeerProfile(peer)
-                            }
-                        },
-                        onReplyWithPost = {
-                            if (!isMine) {
-                                onReplyToPost(post, peer)
                             }
                         },
                         onOpenPeerProfile = {
@@ -1170,11 +886,11 @@ fun FeedScreen(
                     .padding(top = 10.dp)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(4.dp),
                     color = SnapYellow,
                     shadowElevation = 6.dp,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(4.dp))
                         .clickable {
                             scope.launch {
                                 listState.animateScrollToItem(headerItemCount.coerceAtLeast(0))
@@ -1208,18 +924,6 @@ fun FeedScreen(
                 }
             }
         }
-    }
-
-    if (showComposerAudienceDialog && peers.isNotEmpty()) {
-        AudiencePickerDialog(
-            peers = peers,
-            selectedIds = selectedAudiencePeerIds,
-            onDismiss = { showComposerAudienceDialog = false },
-            onConfirm = { nextIds ->
-                selectedAudiencePeerIds = nextIds
-                showComposerAudienceDialog = false
-            }
-        )
     }
 
     if (zoomedImageModel != null) {
@@ -1286,7 +990,7 @@ fun FeedScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("feed_edit_post_input"),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(4.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = SnapYellow,
                             focusedLabelColor = SnapYellow
@@ -1351,54 +1055,6 @@ fun FeedScreen(
         )
     }
 
-    pendingServerPeerToReject?.let { targetPeer ->
-        AlertDialog(
-            onDismissRequest = { pendingServerPeerToReject = null },
-            title = { Text("Supprimer la demande de ${targetPeer.displayName} ?") },
-            text = { Text("Cette demande d’ami sera refusée et retirée de ta liste.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onRejectServerPeer(targetPeer.peerId)
-                        pendingServerPeerToReject = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
-                ) {
-                    Text("Supprimer")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingServerPeerToReject = null }) {
-                    Text("Annuler")
-                }
-            }
-        )
-    }
-
-    pendingP2pPeerToDismiss?.let { req ->
-        AlertDialog(
-            onDismissRequest = { pendingP2pPeerToDismiss = null },
-            title = { Text("Supprimer la demande de ${req.displayName} ?") },
-            text = { Text("Cette demande d’ami à proximité sera supprimée.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onDismissPendingRequest(req.peerId)
-                        pendingP2pPeerToDismiss = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
-                ) {
-                    Text("Supprimer")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingP2pPeerToDismiss = null }) {
-                    Text("Annuler")
-                }
-            }
-        )
-    }
-
     peerToBlock?.let { targetPeer ->
         AlertDialog(
             onDismissRequest = { peerToBlock = null },
@@ -1447,121 +1103,6 @@ fun FeedScreen(
 }
 
 @Composable
-fun PendingServerFriendBanner(
-    peer: PeerEntity,
-    onApprove: () -> Unit,
-    onReject: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.45f))
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                PeerAvatar(
-                    name = peer.displayName,
-                    peerId = peer.peerId,
-                    size = 40.dp,
-                    avatarPath = peer.avatarPath
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = peer.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Veut t’ajouter en ami",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onReject) {
-                    Text("Ignorer", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Button(
-                    onClick = onApprove,
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = SnapYellow)
-                ) {
-                    Text("Accepter", color = SnapYellowInk, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun PendingPeerRequestBanner(
-    request: PeerInvitePayload,
-    onAccept: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, SnapBlue.copy(alpha = 0.45f))
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                PeerAvatar(name = request.displayName, peerId = request.peerId, size = 40.dp)
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = request.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Veut t’ajouter à proximité",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onDismiss) {
-                    Text("Ignorer", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Button(
-                    onClick = onAccept,
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = SnapYellow)
-                ) {
-                    Text("Accepter", color = SnapYellowInk, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun FeedPostCard(
     post: FeedPostEntity,
     isMine: Boolean,
@@ -1577,7 +1118,6 @@ private fun FeedPostCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onAvatarClick: () -> Unit,
-    onReplyWithPost: () -> Unit,
     onOpenPeerProfile: () -> Unit,
     onOpenChat: ((String) -> Unit)? = null,
     onBlockAuthor: () -> Unit,
@@ -1593,8 +1133,9 @@ private fun FeedPostCard(
     }
 
     Card(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(6.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("feed_post_card_${post.id}")
@@ -1703,11 +1244,12 @@ private fun FeedPostCard(
                                 else -> peer?.peerId
                             }
                             Surface(
-                                shape = RoundedCornerShape(50),
-                                color = SnapYellow.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(4.dp),
+                                color = SnapYellow.copy(alpha = 0.14f),
+                                border = BorderStroke(0.75.dp, SnapYellow.copy(alpha = 0.4f)),
                                 modifier = Modifier
                                     .padding(top = 3.dp)
-                                    .clip(RoundedCornerShape(50))
+                                    .clip(RoundedCornerShape(4.dp))
                                     .let { m ->
                                         if (targetChatId != null && onOpenChat != null) {
                                             m.clickable { onOpenChat(targetChatId) }
@@ -1746,8 +1288,7 @@ private fun FeedPostCard(
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
 
-                    val canDmFromMenu = !isMine && (post.sourceType == PostSourceType.P2P || post.authorNostrPubHex != null)
-                    val hasAnyMenuAction = isMine || canDmFromMenu || peer != null || post.caption.isNotBlank()
+                    val hasAnyMenuAction = isMine || peer != null || post.caption.isNotBlank()
                     if (hasAnyMenuAction) {
                         Box {
                             IconButton(
@@ -1807,22 +1348,6 @@ private fun FeedPostCard(
                                         modifier = Modifier.testTag("feed_post_delete_${post.id}")
                                     )
                                 } else {
-                                    if (canDmFromMenu) {
-                                        DropdownMenuItem(
-                                            text = { Text("Répondre") },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.AutoMirrored.Filled.Chat,
-                                                    contentDescription = null,
-                                                    tint = SnapBlue
-                                                )
-                                            },
-                                            onClick = {
-                                                menuExpanded = false
-                                                onReplyWithPost()
-                                            }
-                                        )
-                                    }
                                     if (peer != null) {
                                         DropdownMenuItem(
                                             text = { Text("Voir le profil") },
@@ -1865,7 +1390,7 @@ private fun FeedPostCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 200.dp, max = 380.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(4.dp))
                         .clickable { onImageClick(imageModel) },
                     contentScale = ContentScale.Crop
                 )
@@ -1890,10 +1415,15 @@ private fun FeedPostCard(
                 ) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(4.dp))
                             .background(
                                 if (post.isLikedByMe) SnapPink.copy(alpha = 0.14f)
                                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                            )
+                            .border(
+                                1.dp,
+                                if (post.isLikedByMe) SnapPink.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outline,
+                                RoundedCornerShape(4.dp)
                             )
                             .clickable(onClick = onToggleLike)
                             .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1915,11 +1445,12 @@ private fun FeedPostCard(
 
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(4.dp))
                             .background(
                                 if (commentsCount > 0) MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
                                 else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
                             )
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
                             .clickable(onClick = onOpenComments)
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                             .testTag("feed_post_comments_button_${post.id}"),
@@ -1973,12 +1504,13 @@ private fun FeedPostCard(
                     }
                     if (isMine && post.likesCount > 0 && likedEntries.isNotEmpty()) {
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(4.dp),
                             color = SnapPink.copy(alpha = 0.10f),
+                            border = BorderStroke(0.75.dp, SnapPink.copy(alpha = 0.35f)),
                             modifier = Modifier
                                 .weight(1f, fill = false)
                                 .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(4.dp))
                                 .clickable { showLikersDialog = true }
                                 .testTag("feed_post_likers_button_${post.id}")
                         ) {
@@ -2041,32 +1573,63 @@ private fun FeedPostCard(
                         )
                     }
 
-                    val canDm = !isMine && (post.sourceType == PostSourceType.P2P || post.authorNostrPubHex != null)
-                    if (canDm) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(SnapBlue.copy(alpha = 0.14f))
-                                .clickable(onClick = onReplyWithPost)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Chat,
-                                contentDescription = "Répondre en message",
-                                tint = SnapBlue,
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Répondre",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = SnapBlue
-                            )
-                        }
-                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FeedPostSkeletonCard() {
+    val skelColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+    Card(
+        shape = RoundedCornerShape(6.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("feed_skeleton_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(skelColor)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .width(110.dp)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(skelColor)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(68.dp)
+                            .height(10.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(skelColor.copy(alpha = 0.45f))
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(160.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(skelColor.copy(alpha = 0.5f))
+            )
         }
     }
 }
@@ -2077,20 +1640,21 @@ private fun EmptyFeedCard(
     onOpenCameraTab: () -> Unit
 ) {
     Card(
-        shape = RoundedCornerShape(26.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(6.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(22.dp),
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .clip(CircleShape)
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(4.dp))
                     .background(SnapBlue.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -2098,7 +1662,7 @@ private fun EmptyFeedCard(
                     imageVector = Icons.Filled.Group,
                     contentDescription = null,
                     tint = SnapBlue,
-                    modifier = Modifier.size(26.dp)
+                    modifier = Modifier.size(24.dp)
                 )
             }
             Text(
@@ -2124,7 +1688,7 @@ private fun EmptyFeedCard(
                         .weight(1f)
                         .height(48.dp)
                         .minimumInteractiveComponentSize(),
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(4.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.surfaceVariant,
                         contentColor = MaterialTheme.colorScheme.onSurface
@@ -2138,7 +1702,7 @@ private fun EmptyFeedCard(
                         .weight(1f)
                         .height(48.dp)
                         .minimumInteractiveComponentSize(),
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(4.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SnapYellow,
                         contentColor = SnapYellowInk

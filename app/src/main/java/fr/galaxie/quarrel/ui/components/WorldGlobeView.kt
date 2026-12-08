@@ -594,7 +594,7 @@ fun WorldGlobeView(
                         }
                     }
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = Color.Black.copy(alpha = 0.78f)
                     ) {
                         Text(
@@ -613,7 +613,7 @@ fun WorldGlobeView(
 
         // Attribution + Zoom badge (bottom-start)
         Surface(
-            shape = RoundedCornerShape(50),
+            shape = RoundedCornerShape(6.dp),
             color = Color.Black.copy(alpha = 0.65f),
             modifier = Modifier
                 .align(Alignment.BottomStart)

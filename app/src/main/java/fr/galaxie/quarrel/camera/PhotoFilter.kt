@@ -1,6 +1,8 @@
 package fr.galaxie.quarrel.camera
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -10,6 +12,7 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import java.io.ByteArrayOutputStream
@@ -183,6 +186,82 @@ object PhotoProcessor {
         return Bitmap.createScaledBitmap(rotated, targetW, targetH, true).also {
             if (rotated != source) rotated.recycle()
         }
+    }
+
+    private fun computeInSampleSize(rawWidth: Int, rawHeight: Int, maxDimension: Int): Int {
+        if (rawWidth <= 0 || rawHeight <= 0 || maxDimension <= 0) return 1
+        var inSampleSize = 1
+        val maxRaw = maxOf(rawWidth, rawHeight)
+        while ((maxRaw / inSampleSize) > maxDimension * 2) {
+            inSampleSize *= 2
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    private fun scaleDownIfNeeded(bitmap: Bitmap, maxDimension: Int): Bitmap {
+        val longest = maxOf(bitmap.width, bitmap.height)
+        if (longest <= maxDimension || maxDimension <= 0) return bitmap
+        val scale = maxDimension.toFloat() / longest.toFloat()
+        val targetW = (bitmap.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true).also {
+            if (it != bitmap) bitmap.recycle()
+        }
+    }
+
+    fun decodeSampledBitmapFromBytes(
+        bytes: ByteArray,
+        maxDimension: Int = 1280,
+        preferRgb565: Boolean = true
+    ): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+            inPreferredConfig = if (preferRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        return scaleDownIfNeeded(decoded, maxDimension)
+    }
+
+    fun decodeSampledBitmapFromFile(
+        path: String,
+        maxDimension: Int = 1280,
+        preferRgb565: Boolean = true
+    ): Bitmap? {
+        if (path.isBlank()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+            inPreferredConfig = if (preferRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(path, opts) ?: return null
+        return scaleDownIfNeeded(decoded, maxDimension)
+    }
+
+    fun decodeSampledBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 1280,
+        preferRgb565: Boolean = true
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+            inPreferredConfig = if (preferRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, opts)
+        } ?: return null
+        return scaleDownIfNeeded(decoded, maxDimension)
     }
 
     fun applyFilterAndEncodeJpeg(

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,6 +64,8 @@ fun MyProfileScreen(
     isSelfOnline: Boolean,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenEditIdentity: () -> Unit = onOpenSettings,
+    onOpenActivitySettings: () -> Unit = onOpenSettings,
     onShowFeedback: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -111,10 +114,11 @@ fun MyProfileScreen(
                         )
                     }
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(4.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(4.dp))
                             .minimumInteractiveComponentSize()
                             .testTag("profile_open_settings_button"),
                         onClick = onOpenSettings
@@ -144,8 +148,9 @@ fun MyProfileScreen(
             if (identity.showStreaksAndScore) {
                 item(key = "nexoscore_card") {
                     Card(
-                        shape = RoundedCornerShape(22.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        shape = RoundedCornerShape(6.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                     ) {
                         Row(
                             modifier = Modifier
@@ -170,8 +175,9 @@ fun MyProfileScreen(
                                 )
                             }
                             Surface(
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(4.dp),
                                 color = SnapYellow.copy(alpha = 0.18f),
+                                border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.4f)),
                                 modifier = Modifier.testTag("profile_snapscore_badge")
                             ) {
                                 Text(
@@ -179,7 +185,7 @@ fun MyProfileScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = SnapYellow,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                                 )
                             }
                         }
@@ -189,8 +195,9 @@ fun MyProfileScreen(
 
             item(key = "identity_card") {
                 Card(
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    shape = RoundedCornerShape(6.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Column(
                         modifier = Modifier
@@ -243,7 +250,7 @@ fun MyProfileScreen(
                                 }
                             }
                             TextButton(
-                                onClick = onOpenSettings,
+                                onClick = onOpenEditIdentity,
                                 modifier = Modifier.testTag("profile_edit_in_settings_button")
                             ) {
                                 Icon(
@@ -259,8 +266,9 @@ fun MyProfileScreen(
 
                         if (identity.normalizedHandle.isNotBlank()) {
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(4.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -300,8 +308,9 @@ fun MyProfileScreen(
                         }
 
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(4.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -346,8 +355,9 @@ fun MyProfileScreen(
             item(key = "activity_summary_card") {
                 val hasDiscordLinked = identity.discordUserId.isNotBlank() || identity.discordUsername.isNotBlank()
                 Card(
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    shape = RoundedCornerShape(6.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
                     Column(
                         modifier = Modifier
@@ -373,7 +383,7 @@ fun MyProfileScreen(
                                     "@${identity.discordUsername}"
                                 }
                                 Surface(
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(4.dp),
                                     color = Color(0xFF5865F2).copy(alpha = 0.16f)
                                 ) {
                                     Row(
@@ -423,8 +433,8 @@ fun MyProfileScreen(
                         )
 
                         OutlinedButton(
-                            onClick = onOpenSettings,
-                            shape = RoundedCornerShape(50),
+                            onClick = onOpenActivitySettings,
+                            shape = RoundedCornerShape(4.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .minimumInteractiveComponentSize()

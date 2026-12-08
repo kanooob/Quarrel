@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -484,7 +483,7 @@ fun PeerProfileScreen(
                             .weight(1f)
                             .height(48.dp)
                             .testTag("profile_sheet_chat_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SnapYellow,
                             contentColor = SnapYellowInk
@@ -502,7 +501,7 @@ fun PeerProfileScreen(
                                 .height(48.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("peer_profile_send_photo_button"),
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(1.dp, SnapBlue.copy(alpha = 0.7f))
                         ) {
                             Icon(
@@ -567,7 +566,7 @@ fun PeerProfileScreen(
                         else -> "Flamme Photo 🔥"
                     }
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(6.dp),
                         color = if (expiringStreak) WarmCoral.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
                         border = if (expiringStreak) BorderStroke(1.dp, WarmCoral.copy(alpha = 0.45f)) else null,
                         modifier = Modifier
@@ -603,7 +602,7 @@ fun PeerProfileScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Surface(
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = if (mySnapDone) CyberEmerald.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier.weight(1f)
                                 ) {
@@ -617,7 +616,7 @@ fun PeerProfileScreen(
                                     )
                                 }
                                 Surface(
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = if (theirSnapDone) CyberEmerald.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier.weight(1f)
                                 ) {
@@ -643,7 +642,7 @@ fun PeerProfileScreen(
                         ) {
                             if (peer.isBlocked) {
                                 Surface(
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = WarmCoral.copy(alpha = 0.16f)
                                 ) {
                                     Text(
@@ -657,7 +656,7 @@ fun PeerProfileScreen(
                             }
                             if (!peer.allowPhotos) {
                                 Surface(
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant
                                 ) {
                                     Text(
@@ -670,7 +669,7 @@ fun PeerProfileScreen(
                             }
                             if (!peer.allowGroupAutoAdd) {
                                 Surface(
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = SnapBlue.copy(alpha = 0.14f)
                                 ) {
                                     Text(
@@ -685,7 +684,7 @@ fun PeerProfileScreen(
                     }
                 } else {
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.surface,
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -706,7 +705,7 @@ fun PeerProfileScreen(
                                 )
                                 OutlinedButton(
                                     onClick = { showEditGroupDialog = true },
-                                    shape = RoundedCornerShape(50),
+                                    shape = RoundedCornerShape(6.dp),
                                     modifier = Modifier
                                         .minimumInteractiveComponentSize()
                                         .testTag("edit_group_button")
@@ -723,7 +722,7 @@ fun PeerProfileScreen(
                             )
                             OutlinedButton(
                                 onClick = { showLeaveGroupDialog = true },
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 border = BorderStroke(1.dp, WarmCoral.copy(alpha = 0.6f)),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = WarmCoral),
                                 modifier = Modifier
@@ -746,7 +745,7 @@ fun PeerProfileScreen(
                 TabRow(
                     selectedTabIndex = selectedTab,
                     containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.clip(RoundedCornerShape(50))
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp))
                 ) {
                     Tab(
                         selected = selectedTab == 0,
@@ -796,7 +795,7 @@ fun PeerProfileScreen(
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .aspectRatio(1f)
-                                            .clip(RoundedCornerShape(12.dp))
+                                            .clip(RoundedCornerShape(4.dp))
                                             .clickable { zoomedFile = file }
                                     )
                                 }
@@ -821,11 +820,11 @@ fun PeerProfileScreen(
                             ) {
                                 items(links) { item ->
                                     Surface(
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.surface,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(16.dp))
+                                            .clip(RoundedCornerShape(6.dp))
                                             .clickable {
                                                 runCatching {
                                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.url)))
@@ -957,7 +956,7 @@ fun PeerProfileScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("edit_peer_nickname_input"),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(6.dp)
                     )
                 }
             },
@@ -1083,11 +1082,7 @@ private fun EditGroupDialog(
         if (uri != null) {
             scope.launch {
                 val bmp = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let { raw ->
-                            PhotoProcessor.rotateAndScaleBitmap(raw, 0f, false, 480)
-                        }
-                    }
+                    PhotoProcessor.decodeSampledBitmapFromUri(context, uri, 480, preferRgb565 = false)
                 }
                 if (bmp != null) newAvatar = bmp
             }
@@ -1150,7 +1145,7 @@ private fun EditGroupDialog(
                         modifier = Modifier
                             .weight(1f)
                             .testTag("edit_group_name_input"),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(6.dp)
                     )
                 }
 
@@ -1163,11 +1158,11 @@ private fun EditGroupDialog(
                 availableFriends.forEach { friend ->
                     val checked = friend.peerId in selectedIds
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(6.dp),
                         color = if (checked) SnapYellow.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable {
                                 if (checked) selectedIds.remove(friend.peerId)
                                 else selectedIds.add(friend.peerId)

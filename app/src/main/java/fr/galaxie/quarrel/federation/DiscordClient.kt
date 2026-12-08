@@ -313,7 +313,6 @@ object DiscordClient {
 
     fun formatStatusLabel(status: String): String = when (status.lowercase()) {
         "online" -> "En ligne"
-        "idle" -> "Inactif"
         "dnd" -> "Ne pas déranger"
         "offline" -> "Hors ligne"
         else -> "En ligne"
@@ -349,7 +348,8 @@ object DiscordClient {
                         ?.takeIf { it.isNotBlank() && it != "null" }
                         ?: username
 
-                    val status = data.optString("discord_status", "offline")
+                    val rawStatus = data.optString("discord_status", "offline").lowercase()
+                    val status = if (rawStatus == "idle") "online" else rawStatus
                     var actType = ActivityType.NONE
                     var appName = ""
                     var details = ""

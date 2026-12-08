@@ -11,6 +11,7 @@ import fr.galaxie.quarrel.data.local.FeedPostEntity
 import fr.galaxie.quarrel.data.local.NexoDatabase
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.repository.NexoRepository
+import fr.galaxie.quarrel.federation.DiscordClient
 import fr.galaxie.quarrel.federation.NostrRelayClient
 import fr.galaxie.quarrel.ui.components.effectiveStreakCount
 import fr.galaxie.quarrel.ui.components.isStreakExpiringSoon
@@ -620,6 +621,166 @@ class ExampleRobolectricTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `private comment enforcement rejects third-party content and syncs author count`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                val me = repository.getOrCreateIdentity()
+                val bobPub = "b".repeat(64)
+                val carolPub = "c".repeat(64)
+                val alicePost = FeedPostEntity(
+                    id = "post_bob_1",
+                    authorId = "peer_bob",
+                    authorName = "Bob",
+                    authorNostrPubHex = bobPub,
+                    caption = "Sortie vélo",
+                    timestamp = 10_000L
+                )
+                db.feedPostDao().insertPost(alicePost)
+
+                // Third-party comment from Carol on Bob's post must NOT be stored locally
+                val rejected = repository.saveIncomingFeedComment(
+                    commentId = "c_carol_1",
+                    postId = alicePost.id,
+                    senderId = "peer_carol",
+                    senderName = "Carol",
+                    senderPubHex = carolPub,
+                    text = "Commentaire indiscret",
+                    timestamp = 11_000L
+                )
+                assertFalse(rejected)
+                assertTrue(db.postCommentDao().getCommentsForPost(alicePost.id).isEmpty())
+
+                // Own comment on Bob's post IS stored locally for the comment author
+                val myAdded = repository.addLocalFeedComment(alicePost.id, "Super photo Bob !")
+                assertNotNull(myAdded)
+                assertEquals(1, db.postCommentDao().getCommentsForPost(alicePost.id).size)
+
+                // Unauthorized sender cannot spoof comment count
+                assertFalse(repository.applyRemoteCommentCount(alicePost.id, 99, setOf(carolPub)))
+                assertEquals(1, db.feedPostDao().getPostById(alicePost.id)?.commentsCount)
+
+                // Post author (Bob) updates total comment count without exposing Carol's text
+                assertTrue(repository.applyRemoteCommentCount(alicePost.id, 4, setOf(bobPub)))
+                assertEquals(4, db.feedPostDao().getPostById(alicePost.id)?.commentsCount)
+                assertEquals(1, db.postCommentDao().getCommentsForPost(alicePost.id).size)
+
+                // Self-authored comment echo on Bob's post matching me is idempotent
+                val myComment = myAdded!!.second
+                assertFalse(
+                    repository.saveIncomingFeedComment(
+                        commentId = myComment.id,
+                        postId = alicePost.id,
+                        senderId = me.peerId,
+                        senderName = me.displayName,
+                        senderPubHex = me.nostrPublicKeyHex,
+                        text = myComment.text,
+                        timestamp = myComment.timestamp
+                    )
+                )
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `observeLatestMessagesPerPeer returns only the newest message per conversation`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            runBlocking {
+                db.peerDao().upsertPeer(
+                    PeerEntity(
+                        peerId = "peer_1",
+                        displayName = "Alice",
+                        publicKeyBase64 = "pk1",
+                        isApproved = true
+                    )
+                )
+                db.peerDao().upsertPeer(
+                    PeerEntity(
+                        peerId = "peer_2",
+                        displayName = "Bob",
+                        publicKeyBase64 = "pk2",
+                        isApproved = true
+                    )
+                )
+                db.peerDao().upsertPeer(
+                    PeerEntity(
+                        peerId = "peer_3",
+                        displayName = "Pending",
+                        publicKeyBase64 = "pk3",
+                        isApproved = false
+                    )
+                )
+                db.chatMessageDao().insertMessage(
+                    ChatMessageEntity(
+                        id = "m_p1_old",
+                        peerId = "peer_1",
+                        senderId = "peer_1",
+                        isFromMe = false,
+                        text = "Ancien",
+                        timestamp = 100L
+                    )
+                )
+                db.chatMessageDao().insertMessage(
+                    ChatMessageEntity(
+                        id = "m_p1_new",
+                        peerId = "peer_1",
+                        senderId = "me",
+                        isFromMe = true,
+                        text = "Nouveau",
+                        timestamp = 300L
+                    )
+                )
+                db.chatMessageDao().insertMessage(
+                    ChatMessageEntity(
+                        id = "m_p2_only",
+                        peerId = "peer_2",
+                        senderId = "peer_2",
+                        isFromMe = false,
+                        text = "Salut",
+                        timestamp = 200L
+                    )
+                )
+                db.chatMessageDao().insertMessage(
+                    ChatMessageEntity(
+                        id = "m_p3_pending",
+                        peerId = "peer_3",
+                        senderId = "peer_3",
+                        isFromMe = false,
+                        text = "Ignoré",
+                        timestamp = 400L
+                    )
+                )
+
+                val latest = db.chatMessageDao().observeLatestMessagesPerPeer().first()
+                assertEquals(listOf("m_p1_new", "m_p2_only"), latest.map { it.id })
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `discord status label maps idle to En ligne`() {
+        assertEquals("En ligne", DiscordClient.formatStatusLabel("idle"))
+        assertEquals("En ligne", DiscordClient.formatStatusLabel("online"))
+        assertEquals("Ne pas déranger", DiscordClient.formatStatusLabel("dnd"))
+        assertEquals("Hors ligne", DiscordClient.formatStatusLabel("offline"))
     }
 }
 

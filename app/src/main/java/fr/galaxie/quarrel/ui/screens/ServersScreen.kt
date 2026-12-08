@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -121,6 +120,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import fr.galaxie.quarrel.BuildConfig
 import fr.galaxie.quarrel.R
+import fr.galaxie.quarrel.camera.PhotoProcessor
 import fr.galaxie.quarrel.crypto.KeyBackupCodec
 import fr.galaxie.quarrel.data.identity.BiometricLockHelper
 import fr.galaxie.quarrel.data.identity.CredentialManagerHelper
@@ -172,7 +172,8 @@ private val SETTINGS_ACTIVITY_TYPES = listOf(
 
 private enum class SettingsSubMenu(val title: String) {
     HUB("Paramètres"),
-    PROFIL("Profil"),
+    IDENTITE("Identité & Pseudo"),
+    PROFIL("Profil & Activité"),
     CONFIDENTIALITE("Confidentialité"),
     NOTIFICATION("Notifications"),
     COMPTE("Compte")
@@ -182,6 +183,7 @@ private enum class SettingsSubMenu(val title: String) {
 fun ServersScreen(
     identity: LocalIdentity?,
     isSelfOnline: Boolean,
+    initialSubMenuName: String = "HUB",
     savedAccounts: List<SavedAccountSummary>,
     servers: List<ServerEntity>,
     approvedPeers: List<PeerEntity>,
@@ -243,10 +245,17 @@ fun ServersScreen(
     onDisconnectDiscord: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    var currentMenu by rememberSaveable { mutableStateOf(SettingsSubMenu.HUB) }
+    val resolvedInitialMenu = remember(initialSubMenuName) {
+        SettingsSubMenu.entries.firstOrNull { it.name == initialSubMenuName } ?: SettingsSubMenu.HUB
+    }
+    var currentMenu by rememberSaveable(initialSubMenuName) { mutableStateOf(resolvedInitialMenu) }
+    LaunchedEffect(resolvedInitialMenu) {
+        currentMenu = resolvedInitialMenu
+    }
 
     fun navigateUp() {
-        if (currentMenu != SettingsSubMenu.HUB) {
+        val openedDirectly = resolvedInitialMenu != SettingsSubMenu.HUB && currentMenu == resolvedInitialMenu
+        if (currentMenu != SettingsSubMenu.HUB && !openedDirectly) {
             currentMenu = SettingsSubMenu.HUB
         } else {
             onBack()
@@ -334,7 +343,7 @@ fun ServersScreen(
             scope.launch {
                 val bmp = withContext(Dispatchers.IO) {
                     runCatching {
-                        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                        PhotoProcessor.decodeSampledBitmapFromUri(context, uri, 480, preferRgb565 = false)
                     }.getOrNull()
                 }
                 if (bmp != null) onSaveProfilePhoto(bmp)
@@ -459,12 +468,13 @@ fun ServersScreen(
                     if (identity != null) {
                         item(key = "hub_identity_banner") {
                             Surface(
-                                shape = RoundedCornerShape(22.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(22.dp))
-                                    .clickable { currentMenu = SettingsSubMenu.PROFIL }
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { currentMenu = SettingsSubMenu.IDENTITE }
                                     .testTag("settings_open_profile_card")
                             ) {
                                 Row(
@@ -493,9 +503,9 @@ fun ServersScreen(
                                         )
                                         Text(
                                             text = if (identity.normalizedHandle.isNotBlank()) {
-                                                "@${identity.normalizedHandle} • Modifier mon profil"
+                                                "@${identity.normalizedHandle} • Photo, pseudo et identité"
                                             } else {
-                                                "Profil discret • Modifier mon profil"
+                                                "Profil discret • Photo, pseudo et identité"
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -517,8 +527,8 @@ fun ServersScreen(
                         SettingsSubMenuCard(
                             icon = Icons.Filled.Person,
                             accent = SnapYellow,
-                            title = "Profil",
-                            subtitle = "Pseudo, photo, statut d’activité, Discord et fonctions",
+                            title = "Profil & Activité",
+                            subtitle = "Statut d’activité, Discord, flammes et affichage",
                             testTag = "settings_menu_profil",
                             onClick = { currentMenu = SettingsSubMenu.PROFIL }
                         )
@@ -572,7 +582,7 @@ fun ServersScreen(
                     }
                 }
 
-                SettingsSubMenu.PROFIL -> {
+                SettingsSubMenu.IDENTITE -> {
                     if (identity != null) {
                         item(key = "profil_identity_card") {
                             var pseudoEdit by remember(identity.displayName) { mutableStateOf(identity.displayName) }
@@ -603,8 +613,9 @@ fun ServersScreen(
                             }
 
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -648,7 +659,7 @@ fun ServersScreen(
                                                 )
                                             },
                                             modifier = Modifier.weight(1f).minimumInteractiveComponentSize(),
-                                            shape = RoundedCornerShape(50)
+                                            shape = RoundedCornerShape(6.dp)
                                         ) {
                                             Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp), tint = SnapBlue)
                                             Spacer(modifier = Modifier.width(6.dp))
@@ -664,7 +675,7 @@ fun ServersScreen(
                                                 else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                             },
                                             modifier = Modifier.weight(1f).minimumInteractiveComponentSize(),
-                                            shape = RoundedCornerShape(50),
+                                            shape = RoundedCornerShape(6.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = SnapYellow,
                                                 contentColor = SnapYellowInk
@@ -687,7 +698,7 @@ fun ServersScreen(
                                             label = { Text("Mon pseudo") },
                                             singleLine = true,
                                             modifier = Modifier.weight(1f),
-                                            shape = RoundedCornerShape(16.dp)
+                                            shape = RoundedCornerShape(6.dp)
                                         )
                                         IconButton(
                                             onClick = { onUpdateDisplayName(pseudoEdit) },
@@ -733,7 +744,7 @@ fun ServersScreen(
                                                 singleLine = true,
                                                 isError = handleError != null,
                                                 modifier = Modifier.weight(1f),
-                                                shape = RoundedCornerShape(16.dp)
+                                                shape = RoundedCornerShape(6.dp)
                                             )
                                             IconButton(
                                                 enabled = !isCheckingHandle && handleEdit.isNotBlank(),
@@ -799,11 +810,16 @@ fun ServersScreen(
                                 }
                             }
                         }
+                    }
+                }
 
+                SettingsSubMenu.PROFIL -> {
+                    if (identity != null) {
                         item(key = "profil_features_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -855,8 +871,9 @@ fun ServersScreen(
 
                         item(key = "profil_activity_discord_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -943,7 +960,7 @@ fun ServersScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("activity_app_input"),
-                                            shape = RoundedCornerShape(14.dp)
+                                            shape = RoundedCornerShape(6.dp)
                                         )
 
                                         OutlinedTextField(
@@ -954,7 +971,7 @@ fun ServersScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("activity_detail_input"),
-                                            shape = RoundedCornerShape(14.dp)
+                                            shape = RoundedCornerShape(6.dp)
                                         )
 
                                         OutlinedTextField(
@@ -965,7 +982,7 @@ fun ServersScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("activity_state_input"),
-                                            shape = RoundedCornerShape(14.dp)
+                                            shape = RoundedCornerShape(6.dp)
                                         )
 
                                         Row(
@@ -1039,7 +1056,7 @@ fun ServersScreen(
                                                     activityWithTimer
                                                 )
                                             },
-                                            shape = RoundedCornerShape(50),
+                                            shape = RoundedCornerShape(6.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = SnapYellow,
                                                 contentColor = SnapYellowInk
@@ -1054,7 +1071,7 @@ fun ServersScreen(
                                     }
 
                                     Surface(
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -1094,7 +1111,7 @@ fun ServersScreen(
                                     }
 
                                     Surface(
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -1142,7 +1159,7 @@ fun ServersScreen(
                                     }
 
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -1202,7 +1219,7 @@ fun ServersScreen(
                                                     .fillMaxWidth()
                                                     .minimumInteractiveComponentSize()
                                                     .testTag("settings_notification_access_button"),
-                                                shape = RoundedCornerShape(50),
+                                                shape = RoundedCornerShape(6.dp),
                                                 border = BorderStroke(
                                                     1.dp,
                                                     if (hasMediaListenerAccess) DiscordGreen.copy(alpha = 0.7f) else SnapYellow.copy(alpha = 0.7f)
@@ -1233,7 +1250,7 @@ fun ServersScreen(
                                         }
                                     }
                                     Surface(
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = Color(0xFF5865F2).copy(alpha = 0.14f),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -1302,7 +1319,7 @@ fun ServersScreen(
                                             if (hasDiscordLinked) {
                                                 if (identity.discordUserId.isBlank() || discordSyncState.needsLanyardJoin) {
                                                     Surface(
-                                                        shape = RoundedCornerShape(12.dp),
+                                                        shape = RoundedCornerShape(4.dp),
                                                         color = AmberPulse.copy(alpha = 0.14f),
                                                         modifier = Modifier.fillMaxWidth()
                                                     ) {
@@ -1329,7 +1346,7 @@ fun ServersScreen(
                                                                         .weight(1f)
                                                                         .minimumInteractiveComponentSize()
                                                                         .testTag("settings_discord_lanyard_button"),
-                                                                    shape = RoundedCornerShape(50),
+                                                                    shape = RoundedCornerShape(6.dp),
                                                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5865F2))
                                                                 ) {
                                                                     Icon(
@@ -1347,7 +1364,7 @@ fun ServersScreen(
                                                                         modifier = Modifier
                                                                             .weight(1f)
                                                                             .minimumInteractiveComponentSize(),
-                                                                        shape = RoundedCornerShape(50)
+                                                                        shape = RoundedCornerShape(6.dp)
                                                                     ) {
                                                                         Text("Ajouter ID")
                                                                     }
@@ -1357,7 +1374,7 @@ fun ServersScreen(
                                                                         modifier = Modifier
                                                                             .weight(1f)
                                                                             .minimumInteractiveComponentSize(),
-                                                                        shape = RoundedCornerShape(50)
+                                                                        shape = RoundedCornerShape(6.dp)
                                                                     ) {
                                                                         Text("Synchroniser")
                                                                     }
@@ -1376,7 +1393,7 @@ fun ServersScreen(
                                                             .weight(1f)
                                                             .minimumInteractiveComponentSize()
                                                             .testTag("settings_discord_edit_button"),
-                                                        shape = RoundedCornerShape(50),
+                                                        shape = RoundedCornerShape(6.dp),
                                                         border = BorderStroke(1.dp, Color(0xFF5865F2).copy(alpha = 0.65f))
                                                     ) {
                                                         Text("Modifier", color = Color(0xFF9AA3FF))
@@ -1387,7 +1404,7 @@ fun ServersScreen(
                                                             .weight(1f)
                                                             .minimumInteractiveComponentSize()
                                                             .testTag("settings_discord_disconnect_button"),
-                                                        shape = RoundedCornerShape(50),
+                                                        shape = RoundedCornerShape(6.dp),
                                                         border = BorderStroke(1.dp, WarmCoral.copy(alpha = 0.5f))
                                                     ) {
                                                         Text("Déconnecter", color = WarmCoral)
@@ -1404,7 +1421,7 @@ fun ServersScreen(
                                                             .fillMaxWidth()
                                                             .minimumInteractiveComponentSize()
                                                             .testTag("settings_discord_connect_button"),
-                                                        shape = RoundedCornerShape(50),
+                                                        shape = RoundedCornerShape(6.dp),
                                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5865F2))
                                                     ) {
                                                         Icon(
@@ -1426,7 +1443,7 @@ fun ServersScreen(
                                                             .fillMaxWidth()
                                                             .minimumInteractiveComponentSize()
                                                             .testTag("settings_discord_lanyard_button"),
-                                                        shape = RoundedCornerShape(50),
+                                                        shape = RoundedCornerShape(6.dp),
                                                         border = BorderStroke(1.dp, Color(0xFF5865F2))
                                                     ) {
                                                         Icon(
@@ -1456,7 +1473,7 @@ fun ServersScreen(
                     if (identity != null) {
                         item(key = "privacy_e2ee_banner") {
                             Surface(
-                                shape = RoundedCornerShape(18.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 color = CyberEmerald.copy(alpha = 0.12f),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -1476,8 +1493,9 @@ fun ServersScreen(
                                 Triple(GroupAutoAddPolicy.EVERYONE, "Tout le monde", "Tous les utilisateurs Quarrel peuvent t’ajouter")
                             )
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1519,12 +1537,12 @@ fun ServersScreen(
                                     policyOptions.forEach { (value, label, description) ->
                                         val selected = identity.groupAutoAddPolicy == value
                                         Surface(
-                                            shape = RoundedCornerShape(16.dp),
+                                            shape = RoundedCornerShape(6.dp),
                                             color = if (selected) SnapYellow.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                                             border = if (selected) BorderStroke(1.dp, SnapYellow.copy(alpha = 0.7f)) else null,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(16.dp))
+                                                .clip(RoundedCornerShape(6.dp))
                                                 .clickable { onSetGroupAutoAddPolicy(value) }
                                                 .testTag("group_autoadd_$value")
                                         ) {
@@ -1565,8 +1583,9 @@ fun ServersScreen(
 
                         item(key = "blocked_users_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1614,7 +1633,7 @@ fun ServersScreen(
                                     } else {
                                         blockedPeers.forEach { blocked ->
                                             Surface(
-                                                shape = RoundedCornerShape(16.dp),
+                                                shape = RoundedCornerShape(6.dp),
                                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
@@ -1660,8 +1679,9 @@ fun ServersScreen(
 
                         item(key = "app_lock_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1765,7 +1785,7 @@ fun ServersScreen(
                                                 .fillMaxWidth()
                                                 .minimumInteractiveComponentSize()
                                                 .testTag("settings_change_pin_button"),
-                                            shape = RoundedCornerShape(50)
+                                            shape = RoundedCornerShape(6.dp)
                                         ) {
                                             Text(
                                                 if (identity.appLockPinHash.isNotBlank()) "Modifier le code PIN"
@@ -1788,8 +1808,9 @@ fun ServersScreen(
                                 8760 to "1 an"
                             )
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1859,8 +1880,9 @@ fun ServersScreen(
 
                         item(key = "location_privacy_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1895,8 +1917,9 @@ fun ServersScreen(
 
                         item(key = "friends_access_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -1934,12 +1957,36 @@ fun ServersScreen(
                                     }
 
                                     if (pendingServerPeers.isNotEmpty()) {
-                                        pendingServerPeers.forEach { pending ->
-                                            PendingServerFriendBanner(
-                                                peer = pending,
-                                                onApprove = { onApproveServerPeer(pending.peerId) },
-                                                onReject = { onRejectServerPeer(pending.peerId) }
-                                            )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = SnapYellow.copy(alpha = 0.14f),
+                                            border = BorderStroke(1.dp, SnapYellow),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable(onClick = onOpenAddFriend)
+                                                .testTag("settings_pending_requests_link")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "${pendingServerPeers.size} demande(s) d'ami en attente",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                                Text(
+                                                    text = "Voir",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = SnapYellow
+                                                )
+                                            }
                                         }
                                     }
 
@@ -1952,7 +1999,7 @@ fun ServersScreen(
                                     } else {
                                         friendPeers.forEach { peer ->
                                             Surface(
-                                                shape = RoundedCornerShape(16.dp),
+                                                shape = RoundedCornerShape(6.dp),
                                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
@@ -2052,7 +2099,7 @@ fun ServersScreen(
                 SettingsSubMenu.NOTIFICATION -> {
                     item(key = "notifications_master_card") {
                         Card(
-                            shape = RoundedCornerShape(22.dp),
+                            shape = RoundedCornerShape(6.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                         ) {
                             Column(
@@ -2122,7 +2169,7 @@ fun ServersScreen(
                                             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                         },
                                         modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(50)
+                                        shape = RoundedCornerShape(6.dp)
                                     ) {
                                         Text("Autoriser les notifications Android")
                                     }
@@ -2172,8 +2219,9 @@ fun ServersScreen(
                     if (identity != null) {
                         item(key = "accounts_switcher_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -2214,7 +2262,7 @@ fun ServersScreen(
 
                                     savedAccounts.forEach { acct ->
                                         Surface(
-                                            shape = RoundedCornerShape(16.dp),
+                                            shape = RoundedCornerShape(6.dp),
                                             color = if (acct.isActive) {
                                                 SnapYellow.copy(alpha = 0.14f)
                                             } else {
@@ -2223,7 +2271,7 @@ fun ServersScreen(
                                             border = if (acct.isActive) BorderStroke(1.dp, SnapYellow.copy(alpha = 0.65f)) else null,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(16.dp))
+                                                .clip(RoundedCornerShape(6.dp))
                                                 .clickable(enabled = !acct.isActive) { onSwitchAccount(acct.accountId) }
                                                 .testTag("switch_account_${acct.accountId}")
                                         ) {
@@ -2266,7 +2314,7 @@ fun ServersScreen(
 
                                                 if (acct.isActive) {
                                                     Surface(
-                                                        shape = RoundedCornerShape(50),
+                                                        shape = RoundedCornerShape(6.dp),
                                                         color = CyberEmerald.copy(alpha = 0.18f)
                                                     ) {
                                                         Text(
@@ -2310,7 +2358,7 @@ fun ServersScreen(
                                             .fillMaxWidth()
                                             .minimumInteractiveComponentSize()
                                             .testTag("settings_add_account_button"),
-                                        shape = RoundedCornerShape(50),
+                                        shape = RoundedCornerShape(6.dp),
                                         border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.7f))
                                     ) {
                                         Icon(
@@ -2332,8 +2380,9 @@ fun ServersScreen(
 
                         item(key = "account_sync_backup_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -2356,7 +2405,7 @@ fun ServersScreen(
                                         )
                                     }
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(6.dp),
                                         color = CyberEmerald.copy(alpha = 0.12f),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -2434,7 +2483,7 @@ fun ServersScreen(
                                             .fillMaxWidth()
                                             .minimumInteractiveComponentSize()
                                             .testTag("settings_save_password_manager_button"),
-                                        shape = RoundedCornerShape(50)
+                                        shape = RoundedCornerShape(6.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Password,
@@ -2455,7 +2504,7 @@ fun ServersScreen(
                                             .fillMaxWidth()
                                             .minimumInteractiveComponentSize()
                                             .testTag("settings_download_key_button"),
-                                        shape = RoundedCornerShape(50)
+                                        shape = RoundedCornerShape(6.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Download,
@@ -2472,7 +2521,7 @@ fun ServersScreen(
                                             .fillMaxWidth()
                                             .minimumInteractiveComponentSize()
                                             .testTag("settings_logout_button"),
-                                        shape = RoundedCornerShape(50),
+                                        shape = RoundedCornerShape(6.dp),
                                         border = BorderStroke(1.dp, WarmCoral.copy(alpha = 0.6f))
                                     ) {
                                         Icon(
@@ -2491,11 +2540,11 @@ fun ServersScreen(
 
                     item(key = "advanced_servers_toggle") {
                         Surface(
-                            shape = RoundedCornerShape(22.dp),
+                            shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.surface,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(22.dp))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable { showAdvancedServers = !showAdvancedServers }
                                 .testTag("settings_advanced_servers_toggle")
                         ) {
@@ -2551,8 +2600,9 @@ fun ServersScreen(
                     if (showAdvancedServers) {
                         item(key = "add_server_card") {
                             Card(
-                                shape = RoundedCornerShape(22.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                                shape = RoundedCornerShape(6.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                             ) {
                                 Column(
                                     modifier = Modifier
@@ -2616,7 +2666,7 @@ fun ServersScreen(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .testTag("server_url_input"),
-                                            shape = RoundedCornerShape(14.dp)
+                                            shape = RoundedCornerShape(6.dp)
                                         )
                                         Button(
                                             onClick = {
@@ -2631,7 +2681,7 @@ fun ServersScreen(
                                             modifier = Modifier
                                                 .minimumInteractiveComponentSize()
                                                 .testTag("add_server_button"),
-                                            shape = RoundedCornerShape(50),
+                                            shape = RoundedCornerShape(6.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = SnapYellow,
                                                 contentColor = SnapYellowInk
@@ -2650,11 +2700,11 @@ fun ServersScreen(
                                         quickSuggestions.forEach { preset ->
                                             val alreadyAdded = servers.any { it.url.equals(preset, ignoreCase = true) }
                                             Surface(
-                                                shape = RoundedCornerShape(50),
+                                                shape = RoundedCornerShape(6.dp),
                                                 color = if (alreadyAdded) CyberEmerald.copy(alpha = 0.14f)
                                                 else MaterialTheme.colorScheme.surfaceVariant,
                                                 modifier = Modifier
-                                                    .clip(RoundedCornerShape(50))
+                                                    .clip(RoundedCornerShape(6.dp))
                                                     .clickable(enabled = !alreadyAdded) {
                                                         if (selectedType == ServerType.NOSTR) onAddNostrRelay(preset)
                                                         else onAddMastodonServer(preset)
@@ -2687,7 +2737,7 @@ fun ServersScreen(
 
                         item(key = "p2p_node_card") {
                             Surface(
-                                shape = RoundedCornerShape(18.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 color = MaterialTheme.colorScheme.surface
                             ) {
                                 Row(
@@ -2938,7 +2988,7 @@ fun ServersScreen(
                             .fillMaxWidth()
                             .minimumInteractiveComponentSize()
                             .testTag("discord_dialog_lanyard_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         border = BorderStroke(1.dp, Color(0xFF5865F2))
                     ) {
                         Icon(
@@ -2987,11 +3037,12 @@ private fun SettingsSubMenuCard(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(6.dp),
         color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
             .testTag(testTag)
     ) {
@@ -3043,8 +3094,9 @@ private fun SettingsSubMenuCard(
 @Composable
 private fun AboutQuarrelCard() {
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(6.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Row(
             modifier = Modifier
@@ -3081,7 +3133,7 @@ private fun AboutQuarrelCard() {
                 )
             }
             Surface(
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.primaryContainer,
                 modifier = Modifier.testTag("settings_semver_badge")
             ) {
@@ -3163,8 +3215,9 @@ private fun ServerItemCard(
     }
 
     Card(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(6.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("server_card_${server.id}")
@@ -3187,7 +3240,7 @@ private fun ServerItemCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(4.dp))
                             .background(accent.copy(alpha = 0.16f))
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
@@ -3256,7 +3309,7 @@ private fun ServerItemCard(
                         if (server.accessToken.isNullOrBlank()) {
                             OutlinedButton(
                                 onClick = onAuthClick,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(4.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                 modifier = Modifier.size(width = 88.dp, height = 34.dp)
                             ) {
@@ -3264,10 +3317,10 @@ private fun ServerItemCard(
                             }
                         } else {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(4.dp),
                                 color = CyberEmerald.copy(alpha = 0.14f),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(4.dp))
                                     .clickable { onDisconnectClick() }
                             ) {
                                 Row(

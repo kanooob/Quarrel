@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,7 +34,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,16 +41,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -102,8 +103,10 @@ import fr.galaxie.quarrel.data.identity.LocalIdentity
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.p2p.InviteLinkCodec
 import fr.galaxie.quarrel.p2p.P2pStatus
+import fr.galaxie.quarrel.p2p.PeerInvitePayload
 import fr.galaxie.quarrel.ui.HandleSearchUiState
 import fr.galaxie.quarrel.ui.components.PeerAvatar
+import fr.galaxie.quarrel.ui.theme.CyberEmerald
 import fr.galaxie.quarrel.ui.theme.OlivePrimaryLight
 import fr.galaxie.quarrel.ui.theme.SnapBlue
 import fr.galaxie.quarrel.ui.theme.SnapYellow
@@ -116,8 +119,9 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
 private enum class ConnectMode(val title: String, val chipLabel: String) {
-    SEARCH_DIRECTORY("Ajouter un ami", "Nom d'utilisateur"),
+    SEARCH_DIRECTORY("Ajouter un ami", "Nom"),
     CREATE_GROUP("Créer un groupe", "Groupe"),
+    REQUESTS("Demandes d'amis", "Demandes"),
     MY_CODE("Mon QR code & lien", "Mon QR"),
     SCAN_QR("Scanner un QR code", "Scanner"),
     PASTE_LINK("Coller un lien ou code", "Lien")
@@ -132,17 +136,23 @@ fun PeerConnectSheet(
     compactCode: String?,
     handleSearchState: HandleSearchUiState,
     approvedFriends: List<PeerEntity>,
+    pendingServerPeers: List<PeerEntity> = emptyList(),
     onSearchByHandle: (String) -> Unit,
     onClearHandleSearch: () -> Unit,
     onAddNostrContact: (pubHex: String, displayName: String?, handle: String?) -> Unit,
     onCreateGroup: (name: String, members: List<PeerEntity>, avatarBitmap: Bitmap?) -> Unit,
     onUpdateDisplayName: (String) -> Unit,
     onAddPeerFromInput: (rawInput: String, customNickname: String?) -> Unit,
+    onApproveServerPeer: (String) -> Unit = {},
+    onRejectServerPeer: (String) -> Unit = {},
+    onAcceptPendingRequest: (PeerInvitePayload) -> Unit = {},
+    onDismissPendingRequest: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var mode by remember { mutableStateOf(ConnectMode.SEARCH_DIRECTORY) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    val totalPendingRequests = pendingServerPeers.size + p2pStatus.pendingPeerRequests.size
 
     BackHandler(enabled = mode != ConnectMode.SEARCH_DIRECTORY) {
         mode = ConnectMode.SEARCH_DIRECTORY
@@ -155,6 +165,7 @@ fun PeerConnectSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
         containerColor = MaterialTheme.colorScheme.surface
     ) {
         Column(
@@ -176,7 +187,7 @@ fun PeerConnectSheet(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    if (mode != ConnectMode.SEARCH_DIRECTORY) {
+                    if (mode !in listOf(ConnectMode.SEARCH_DIRECTORY, ConnectMode.CREATE_GROUP, ConnectMode.REQUESTS)) {
                         TextButton(
                             onClick = { mode = ConnectMode.SEARCH_DIRECTORY },
                             modifier = Modifier.padding(0.dp)
@@ -191,8 +202,9 @@ fun PeerConnectSheet(
                         onClick = { showOverflowMenu = true },
                         modifier = Modifier
                             .size(44.dp)
-                            .clip(CircleShape)
+                            .clip(RoundedCornerShape(6.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
                             .minimumInteractiveComponentSize()
                             .testTag("connect_more_options_button")
                     ) {
@@ -238,25 +250,34 @@ fun PeerConnectSheet(
                 }
             }
 
-            val selectorModes = listOf(ConnectMode.SEARCH_DIRECTORY, ConnectMode.CREATE_GROUP)
+            val selectorModes = listOf(
+                ConnectMode.SEARCH_DIRECTORY,
+                ConnectMode.CREATE_GROUP,
+                ConnectMode.REQUESTS
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 selectorModes.forEach { tab ->
                     val selected = mode == tab
+                    val tabShape = RoundedCornerShape(6.dp)
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = tabShape,
                         color = if (selected) SnapYellow else MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) SnapYellow else MaterialTheme.colorScheme.outline
+                        ),
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(50))
+                            .clip(tabShape)
                             .clickable { mode = tab }
                             .minimumInteractiveComponentSize()
                             .testTag("connect_tab_${tab.name.lowercase()}")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
@@ -264,18 +285,25 @@ fun PeerConnectSheet(
                                 imageVector = when (tab) {
                                     ConnectMode.SEARCH_DIRECTORY -> Icons.Filled.PersonAdd
                                     ConnectMode.CREATE_GROUP -> Icons.Filled.GroupAdd
+                                    ConnectMode.REQUESTS -> Icons.Filled.Inbox
                                     else -> Icons.Filled.PersonAdd
                                 },
                                 contentDescription = null,
                                 tint = if (selected) SnapYellowInk else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = tab.chipLabel,
-                                style = MaterialTheme.typography.labelLarge,
+                                text = if (tab == ConnectMode.REQUESTS && totalPendingRequests > 0) {
+                                    "${tab.chipLabel} ($totalPendingRequests)"
+                                } else {
+                                    tab.chipLabel
+                                },
+                                style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) SnapYellowInk else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (selected) SnapYellowInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -300,6 +328,14 @@ fun PeerConnectSheet(
                         onDismiss()
                     }
                 )
+                ConnectMode.REQUESTS -> FriendRequestsTabContent(
+                    pendingServerPeers = pendingServerPeers,
+                    pendingP2pRequests = p2pStatus.pendingPeerRequests,
+                    onApproveServerPeer = onApproveServerPeer,
+                    onRejectServerPeer = onRejectServerPeer,
+                    onAcceptP2pRequest = onAcceptPendingRequest,
+                    onDismissP2pRequest = onDismissPendingRequest
+                )
                 ConnectMode.MY_CODE -> MyQrTabContent(
                     identity = identity,
                     inviteUri = inviteUri,
@@ -320,6 +356,268 @@ fun PeerConnectSheet(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun FriendRequestsTabContent(
+    pendingServerPeers: List<PeerEntity>,
+    pendingP2pRequests: List<PeerInvitePayload>,
+    onApproveServerPeer: (String) -> Unit,
+    onRejectServerPeer: (String) -> Unit,
+    onAcceptP2pRequest: (PeerInvitePayload) -> Unit,
+    onDismissP2pRequest: (String) -> Unit
+) {
+    var pendingServerToReject by remember { mutableStateOf<PeerEntity?>(null) }
+    var pendingP2pToReject by remember { mutableStateOf<PeerInvitePayload?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (pendingServerPeers.isEmpty() && pendingP2pRequests.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("requests_empty_state")
+            ) {
+                Text(
+                    text = "Aucune demande d'ami en attente.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+        } else {
+            pendingServerPeers.forEach { peer ->
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pending_server_request_${peer.peerId}")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PeerAvatar(
+                                name = peer.displayName,
+                                peerId = peer.peerId,
+                                avatarPath = peer.avatarPath,
+                                size = 40.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = peer.displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = peer.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                                        ?: "Demande via relais",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            IconButton(
+                                onClick = { pendingServerToReject = peer },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.dp, WarmCoral.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reject_server_request_${peer.peerId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Refuser ${peer.displayName}",
+                                    tint = WarmCoral,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Button(
+                                onClick = { onApproveServerPeer(peer.peerId) },
+                                shape = RoundedCornerShape(6.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = CyberEmerald,
+                                    contentColor = Color.Black
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("accept_server_request_${peer.peerId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Accepter", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            pendingP2pRequests.forEach { request ->
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pending_p2p_request_${request.peerId}")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PeerAvatar(
+                                name = request.displayName,
+                                peerId = request.peerId,
+                                size = 40.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = request.displayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Connexion locale (${request.host})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            IconButton(
+                                onClick = { pendingP2pToReject = request },
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .border(1.dp, WarmCoral.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reject_p2p_request_${request.peerId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Refuser ${request.displayName}",
+                                    tint = WarmCoral,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Button(
+                                onClick = { onAcceptP2pRequest(request) },
+                                shape = RoundedCornerShape(6.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SnapYellow,
+                                    contentColor = SnapYellowInk
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("accept_p2p_request_${request.peerId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Accepter", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingServerToReject?.let { peer ->
+        AlertDialog(
+            onDismissRequest = { pendingServerToReject = null },
+            shape = RoundedCornerShape(6.dp),
+            title = { Text("Refuser la demande ?") },
+            text = { Text("${peer.displayName} ne sera pas ajouté à tes amis.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRejectServerPeer(peer.peerId)
+                        pendingServerToReject = null
+                    },
+                    shape = RoundedCornerShape(6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
+                ) {
+                    Text("Refuser")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingServerToReject = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
+    }
+
+    pendingP2pToReject?.let { request ->
+        AlertDialog(
+            onDismissRequest = { pendingP2pToReject = null },
+            shape = RoundedCornerShape(6.dp),
+            title = { Text("Refuser la demande ?") },
+            text = { Text("${request.displayName} ne sera pas ajouté à tes amis.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDismissP2pRequest(request.peerId)
+                        pendingP2pToReject = null
+                    },
+                    shape = RoundedCornerShape(6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral)
+                ) {
+                    Text("Refuser")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingP2pToReject = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
     }
 }
 
@@ -352,8 +650,9 @@ private fun SearchHandleTabContent(
     ) {
         if (identity != null && identity.normalizedHandle.isNotBlank()) {
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -397,7 +696,7 @@ private fun SearchHandleTabContent(
                             clipboard.setPrimaryClip(ClipData.newPlainText("Nom d'utilisateur Quarrel", toCopy))
                             copiedOwnHandle = true
                         },
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -433,7 +732,7 @@ private fun SearchHandleTabContent(
                     if (queryInput.trim().isNotEmpty()) onSearch(queryInput)
                 }
             ),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(6.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("search_handle_input")
@@ -441,7 +740,7 @@ private fun SearchHandleTabContent(
 
         if (queryInput.trim().isEmpty()) {
             Text(
-                text = "Partage ton QR code ou ton lien d’invitation, ou cherche le nom d'utilisateur d’un ami.",
+                text = "Cherche un nom d'utilisateur ou partage ton QR code.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 8.dp)
@@ -488,8 +787,9 @@ private fun SearchHandleTabContent(
             )
             searchState.results.forEach { profile ->
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("handle_result_${profile.handle}")
@@ -532,7 +832,7 @@ private fun SearchHandleTabContent(
                         Spacer(modifier = Modifier.width(8.dp))
                         Button(
                             onClick = { onAddFriend(profile.pubHex, profile.displayName, profile.handle) },
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = SnapYellow,
                                 contentColor = SnapYellowInk
@@ -591,7 +891,7 @@ private fun MyQrTabContent(
                 label = { Text("Ton pseudo") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(16.dp)
+                shape = RoundedCornerShape(6.dp)
             )
             IconButton(
                 onClick = { onUpdateDisplayName(editingName) },
@@ -609,9 +909,9 @@ private fun MyQrTabContent(
 
         if (qrBitmap != null) {
             Surface(
-                shape = RoundedCornerShape(26.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = Color.White,
-                border = BorderStroke(4.dp, SnapYellow)
+                border = BorderStroke(3.dp, SnapYellow)
             ) {
                 Image(
                     bitmap = qrBitmap.asImageBitmap(),
@@ -625,8 +925,9 @@ private fun MyQrTabContent(
 
         if (!compactCode.isNullOrBlank()) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
@@ -656,7 +957,7 @@ private fun MyQrTabContent(
                     .height(48.dp)
                     .minimumInteractiveComponentSize()
                     .testTag("copy_invite_button"),
-                shape = RoundedCornerShape(50)
+                shape = RoundedCornerShape(6.dp)
             ) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
@@ -677,7 +978,7 @@ private fun MyQrTabContent(
                     .height(48.dp)
                     .minimumInteractiveComponentSize()
                     .testTag("share_invite_button"),
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SnapYellow,
                     contentColor = SnapYellowInk
@@ -731,7 +1032,7 @@ private fun QrScannerTabContent(
             Button(
                 onClick = { launcher.launch(Manifest.permission.CAMERA) },
                 modifier = Modifier.minimumInteractiveComponentSize(),
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = SnapYellow, contentColor = SnapYellowInk)
             ) {
                 Text("Autoriser la caméra", fontWeight = FontWeight.Bold)
@@ -810,7 +1111,7 @@ private fun QrScannerTabContent(
         modifier = Modifier
             .fillMaxWidth()
             .height(290.dp)
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(6.dp))
             .background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
@@ -818,7 +1119,7 @@ private fun QrScannerTabContent(
         Box(
             modifier = Modifier
                 .size(190.dp)
-                .border(3.dp, SnapYellow, RoundedCornerShape(22.dp))
+                .border(3.dp, SnapYellow, RoundedCornerShape(6.dp))
         )
         Text(
             text = "Aligne le QR code de ton ami",
@@ -827,7 +1128,7 @@ private fun QrScannerTabContent(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 12.dp)
-                .clip(RoundedCornerShape(50))
+                .clip(RoundedCornerShape(4.dp))
                 .background(Color.Black.copy(alpha = 0.65f))
                 .padding(horizontal = 14.dp, vertical = 6.dp)
         )
@@ -859,7 +1160,7 @@ private fun PasteInviteTabContent(
                 .testTag("paste_invite_input"),
             minLines = 3,
             maxLines = 5,
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(6.dp)
         )
         OutlinedTextField(
             value = friendPseudo,
@@ -870,7 +1171,7 @@ private fun PasteInviteTabContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("paste_invite_pseudo_input"),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(6.dp)
         )
         Button(
             onClick = {
@@ -882,7 +1183,7 @@ private fun PasteInviteTabContent(
                 .height(50.dp)
                 .minimumInteractiveComponentSize()
                 .testTag("submit_invite_button"),
-            shape = RoundedCornerShape(50),
+            shape = RoundedCornerShape(6.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = SnapYellow,
                 contentColor = SnapYellowInk
@@ -910,11 +1211,7 @@ private fun CreateGroupTabContent(
         if (uri != null) {
             scope.launch {
                 val bmp = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let { raw ->
-                            PhotoProcessor.rotateAndScaleBitmap(raw, 0f, false, 480)
-                        }
-                    }
+                    PhotoProcessor.decodeSampledBitmapFromUri(context, uri, 480, preferRgb565 = false)
                 }
                 if (bmp != null) groupAvatar = bmp
             }
@@ -929,12 +1226,13 @@ private fun CreateGroupTabContent(
     ) {
         if (availablePeers.size < 2) {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "Ajoute d'abord au moins 2 amis depuis l'onglet « Nom d'utilisateur » ou via QR code pour pouvoir créer un groupe privé.",
+                    text = "Ajoute au moins 2 amis pour créer un groupe.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(16.dp)
@@ -948,8 +1246,9 @@ private fun CreateGroupTabContent(
                 Box(
                     modifier = Modifier
                         .size(58.dp)
-                        .clip(CircleShape)
+                        .clip(RoundedCornerShape(6.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
                         .clickable {
                             galleryLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -981,7 +1280,7 @@ private fun CreateGroupTabContent(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("create_group_name_input"),
-                    shape = RoundedCornerShape(16.dp)
+                    shape = RoundedCornerShape(6.dp)
                 )
             }
 
@@ -994,11 +1293,12 @@ private fun CreateGroupTabContent(
             availablePeers.forEach { friend ->
                 val checked = friend.peerId in selectedIds
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(6.dp),
                     color = if (checked) SnapYellow.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, if (checked) SnapYellow else MaterialTheme.colorScheme.outline),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable {
                             if (checked) selectedIds.remove(friend.peerId)
                             else selectedIds.add(friend.peerId)
@@ -1048,7 +1348,7 @@ private fun CreateGroupTabContent(
                     .height(50.dp)
                     .minimumInteractiveComponentSize()
                     .testTag("confirm_create_group_button"),
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SnapYellow,
                     contentColor = SnapYellowInk

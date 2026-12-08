@@ -278,7 +278,8 @@ data class FeedPostEntity(
     val isEdited: Boolean = false,
     val audiencePeerId: String? = null,
     val audienceLabel: String = "",
-    val likedByJson: String = "[]"
+    val likedByJson: String = "[]",
+    val commentsCount: Int = 0
 )
 
 @Entity(tableName = "post_comments")

@@ -260,7 +260,7 @@ fun MapGlobeScreen(
                         onClick = onOpenProfile
                     )
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.1f))
                     ) {
@@ -331,7 +331,7 @@ fun MapGlobeScreen(
             }
 
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -414,11 +414,11 @@ fun MapGlobeScreen(
                     ) {
                         val approxSelected = !identity.sharePreciseLocation
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             color = if (approxSelected) SnapYellow.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
                             border = if (approxSelected) BorderStroke(1.dp, SnapYellow.copy(alpha = 0.7f)) else null,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable {
                                     onToggleSharePreciseLocation(false)
                                     if (identity.shareLocation && (hasCoarsePerm() || hasFinePerm())) {
@@ -438,11 +438,11 @@ fun MapGlobeScreen(
 
                         val preciseSelected = identity.sharePreciseLocation
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             color = if (preciseSelected) CyberEmerald.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant,
                             border = if (preciseSelected) BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.8f)) else null,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(50))
+                                .clip(RoundedCornerShape(6.dp))
                                 .clickable {
                                     if (hasFinePerm()) {
                                         onToggleSharePreciseLocation(true)
@@ -476,7 +476,7 @@ fun MapGlobeScreen(
             // Compact vertical +/- zoom buttons in top-right right below the settings/location card
             Box(modifier = Modifier.fillMaxWidth()) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(6.dp),
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
                     modifier = Modifier.align(Alignment.TopEnd)
@@ -523,7 +523,7 @@ fun MapGlobeScreen(
 
         if (selectedFriend != null) {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(6.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.45f)),
                 modifier = Modifier
@@ -568,10 +568,10 @@ fun MapGlobeScreen(
                         }
                     }
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = SnapYellow.copy(alpha = 0.2f),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable { onOpenPeerProfile(selectedFriend) }
                     ) {
                         Row(
@@ -619,7 +619,7 @@ fun MapGlobeScreen(
                         friend.longitude != null &&
                         (friend.locationUpdatedAt == 0L || (System.currentTimeMillis() - friend.locationUpdatedAt) < NexoRepository.LOCATION_TTL_MS)
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                         border = if (selectedFriendId == friend.peerId) {
                             BorderStroke(1.5.dp, SnapYellow)
@@ -627,7 +627,7 @@ fun MapGlobeScreen(
                             BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.45f))
                         } else null,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable {
                                 if (hasLoc) {
                                     focusLat = friend.latitude!!

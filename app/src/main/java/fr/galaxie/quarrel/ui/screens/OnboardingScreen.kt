@@ -263,7 +263,7 @@ fun OnboardingScreen(
                         textAlign = TextAlign.Center
                     )
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Text(
@@ -282,7 +282,7 @@ fun OnboardingScreen(
                             .fillMaxWidth()
                             .height(56.dp)
                             .testTag("onboarding_create_account_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SnapYellow,
                             contentColor = SnapYellowInk
@@ -309,7 +309,7 @@ fun OnboardingScreen(
                             .fillMaxWidth()
                             .height(56.dp)
                             .testTag("onboarding_reconnect_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.outline)
                     ) {
                         Icon(
@@ -370,7 +370,7 @@ fun OnboardingScreen(
                     }
 
                     Card(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(6.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -400,7 +400,7 @@ fun OnboardingScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("onboarding_pseudo_input"),
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = SnapYellow
                                 )
@@ -454,7 +454,7 @@ fun OnboardingScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("onboarding_handle_input"),
-                                    shape = RoundedCornerShape(16.dp),
+                                    shape = RoundedCornerShape(6.dp),
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = SnapYellow
                                     )
@@ -479,7 +479,7 @@ fun OnboardingScreen(
                                 }
                             } else {
                                 Surface(
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = RoundedCornerShape(6.dp),
                                     color = SnapBlue.copy(alpha = 0.12f),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -495,7 +495,7 @@ fun OnboardingScreen(
                     }
 
                     Card(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(6.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -541,7 +541,7 @@ fun OnboardingScreen(
                             )
 
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -587,7 +587,7 @@ fun OnboardingScreen(
                                     .height(50.dp)
                                     .minimumInteractiveComponentSize()
                                     .testTag("onboarding_download_key_button"),
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = SnapBlue,
                                     contentColor = SnapYellowInk
@@ -608,7 +608,7 @@ fun OnboardingScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(4.dp))
                                     .clickable { acceptedTerms = !acceptedTerms }
                                     .padding(vertical = 4.dp)
                             ) {
@@ -660,7 +660,7 @@ fun OnboardingScreen(
                             .fillMaxWidth()
                             .height(54.dp)
                             .testTag("onboarding_continue_verify_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SnapYellow,
                             contentColor = SnapYellowInk
@@ -706,7 +706,7 @@ fun OnboardingScreen(
                     }
 
                     Card(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(6.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -733,7 +733,7 @@ fun OnboardingScreen(
                                     .height(48.dp)
                                     .minimumInteractiveComponentSize()
                                     .testTag("onboarding_verify_import_file_button"),
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 border = BorderStroke(1.dp, SnapBlue)
                             ) {
                                 Icon(
@@ -756,7 +756,7 @@ fun OnboardingScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("onboarding_verify_key_input"),
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 isError = verifyError != null
                             )
 
@@ -806,7 +806,7 @@ fun OnboardingScreen(
                             .fillMaxWidth()
                             .height(54.dp)
                             .testTag("onboarding_finish_create_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SnapYellow,
                             contentColor = SnapYellowInk
@@ -856,7 +856,7 @@ fun OnboardingScreen(
                     }
 
                     Card(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(6.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -911,7 +911,7 @@ fun OnboardingScreen(
                                     .height(50.dp)
                                     .minimumInteractiveComponentSize()
                                     .testTag("onboarding_password_manager_signin_button"),
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = SnapYellow,
                                     contentColor = SnapYellowInk
@@ -928,7 +928,7 @@ fun OnboardingScreen(
                     }
 
                     Card(
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(6.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -951,7 +951,7 @@ fun OnboardingScreen(
                                     .height(48.dp)
                                     .minimumInteractiveComponentSize()
                                     .testTag("onboarding_import_file_button"),
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 border = BorderStroke(1.dp, SnapBlue)
                             ) {
                                 Icon(
@@ -996,13 +996,13 @@ fun OnboardingScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("onboarding_reconnect_key_input"),
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 isError = reconnectError != null
                             )
 
                             if (extractedPreview != null) {
                                 Surface(
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(4.dp),
                                     color = CyberEmerald.copy(alpha = 0.12f),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
@@ -1040,7 +1040,7 @@ fun OnboardingScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(4.dp))
                                     .clickable { showReconnectAdvanced = !showReconnectAdvanced }
                                     .padding(vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1073,7 +1073,7 @@ fun OnboardingScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("onboarding_reconnect_pseudo_input"),
-                                        shape = RoundedCornerShape(16.dp)
+                                        shape = RoundedCornerShape(6.dp)
                                     )
 
                                     Row(
@@ -1118,7 +1118,7 @@ fun OnboardingScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("onboarding_reconnect_handle_input"),
-                                            shape = RoundedCornerShape(16.dp)
+                                            shape = RoundedCornerShape(6.dp)
                                         )
                                     }
                                 }
@@ -1174,7 +1174,7 @@ fun OnboardingScreen(
                             .fillMaxWidth()
                             .height(54.dp)
                             .testTag("onboarding_submit_reconnect_button"),
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SnapYellow,
                             contentColor = SnapYellowInk

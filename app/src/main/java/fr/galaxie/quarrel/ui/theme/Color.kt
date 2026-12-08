@@ -27,7 +27,6 @@ val SnapBlue = QuarrelCyan
 val SnapPink = QuarrelPink
 
 val DiscordGreen = Color(0xFF23A55A)
-val DiscordIdle = Color(0xFFF0B232)
 val DiscordDnd = Color(0xFFF23F43)
 val DiscordOfflineGray = Color(0xFF80848E)
 

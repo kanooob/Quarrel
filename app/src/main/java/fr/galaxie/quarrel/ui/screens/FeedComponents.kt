@@ -93,9 +93,9 @@ fun FriendSpotlightCard(
     val streakExpiring = isStreakExpiringSoon(friend)
 
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(6.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.55f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("feed_friend_spotlight_card")
@@ -114,7 +114,7 @@ fun FriendSpotlightCard(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(4.dp))
                         .clickable(onClick = onOpenProfile),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -196,10 +196,11 @@ fun FriendSpotlightCard(
             ) {
                 if (onOpenChat != null) {
                     Surface(
-                        shape = RoundedCornerShape(50),
-                        color = SnapBlue.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(4.dp),
+                        color = SnapBlue.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, SnapBlue.copy(alpha = 0.4f)),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(4.dp))
                             .clickable(onClick = onOpenChat)
                             .minimumInteractiveComponentSize()
                             .testTag("spotlight_chat_button")
@@ -226,10 +227,11 @@ fun FriendSpotlightCard(
                 }
                 if (onStartCall != null) {
                     Surface(
-                        shape = RoundedCornerShape(50),
-                        color = CyberEmerald.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(4.dp),
+                        color = CyberEmerald.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.4f)),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(4.dp))
                             .clickable(onClick = onStartCall)
                             .minimumInteractiveComponentSize()
                             .testTag("spotlight_call_button")
@@ -255,10 +257,11 @@ fun FriendSpotlightCard(
                     }
                 }
                 Surface(
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(4.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(4.dp))
                         .clickable(onClick = onOpenProfile)
                         .minimumInteractiveComponentSize()
                         .testTag("spotlight_profile_button")
@@ -292,20 +295,21 @@ fun EmptyFilterFeedCard(
     onResetFilters: () -> Unit
 ) {
     Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(6.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(22.dp),
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(50.dp)
-                    .clip(CircleShape)
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(4.dp))
                     .background(SnapYellow.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -313,7 +317,7 @@ fun EmptyFilterFeedCard(
                     imageVector = Icons.Filled.FilterListOff,
                     contentDescription = null,
                     tint = SnapYellow,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
             Text(
@@ -324,14 +328,14 @@ fun EmptyFilterFeedCard(
                 textAlign = TextAlign.Center
             )
             Text(
-                text = "Essaie une autre recherche ou réaffiche tout le fil.",
+                text = "Modifie le filtre ou réaffiche le fil complet.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
             Button(
                 onClick = onResetFilters,
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(4.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SnapYellow,
                     contentColor = SnapYellowInk
@@ -362,11 +366,25 @@ fun FeedCommentsBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var commentDraft by remember(post.id) { mutableStateOf("") }
-    val sortedComments = remember(comments) { comments.sortedBy { it.timestamp } }
+    val visibleComments = remember(comments, isPostMine, myIdentity?.peerId, myIdentity?.nostrPublicKeyHex) {
+        val base = if (isPostMine) {
+            comments
+        } else {
+            comments.filter { comment ->
+                comment.authorId == myIdentity?.peerId ||
+                    (!comment.authorNostrPubHex.isNullOrBlank() &&
+                        !myIdentity?.nostrPublicKeyHex.isNullOrBlank() &&
+                        comment.authorNostrPubHex.equals(myIdentity.nostrPublicKeyHex, ignoreCase = true))
+            }
+        }
+        base.sortedBy { it.timestamp }
+    }
+    val totalCommentsCount = maxOf(post.commentsCount, visibleComments.size)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
         containerColor = MaterialTheme.colorScheme.surface,
         modifier = Modifier.testTag("feed_comments_sheet")
     ) {
@@ -386,16 +404,16 @@ fun FeedCommentsBottomSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Commentaires (${sortedComments.size})",
+                        text = "Commentaires ($totalCommentsCount)",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     val postSummary = post.caption.trim().ifBlank {
                         if (!post.imagePath.isNullOrBlank() || !post.remoteImageUrl.isNullOrBlank()) {
-                            "Photo partagée par ${post.authorName}"
+                            "Photo de ${post.authorName}"
                         } else {
-                            "Moment partagé"
+                            "Publication"
                         }
                     }
                     Text(
@@ -414,13 +432,31 @@ fun FeedCommentsBottomSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            if (!isPostMine) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("feed_comments_privacy_notice")
+                ) {
+                    Text(
+                        text = "Privé : seuls l’auteur du post et celui du commentaire peuvent lire les commentaires.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                }
+            }
 
-            if (sortedComments.isEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+            if (visibleComments.isEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 28.dp),
+                        .padding(vertical = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -428,18 +464,27 @@ fun FeedCommentsBottomSheet(
                         imageVector = Icons.Outlined.ChatBubbleOutline,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(30.dp)
                     )
                     Text(
-                        text = "Aucun commentaire pour le moment",
+                        text = if (!isPostMine && totalCommentsCount > 0) {
+                            "$totalCommentsCount commentaire(s) privé(s)"
+                        } else {
+                            "Aucun commentaire"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Sois le premier à réagir en privé !",
+                        text = if (!isPostMine && totalCommentsCount > 0) {
+                            "Les commentaires des autres amis restent privés."
+                        } else {
+                            "Écris un commentaire privé visible par l’auteur."
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
                 }
             } else {
@@ -450,7 +495,7 @@ fun FeedCommentsBottomSheet(
                     contentPadding = PaddingValues(vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(items = sortedComments, key = { it.id }) { comment ->
+                    items(items = visibleComments, key = { it.id }) { comment ->
                         val isCommentMine = comment.authorId == myIdentity?.peerId ||
                             (!comment.authorNostrPubHex.isNullOrBlank() &&
                                 !myIdentity?.nostrPublicKeyHex.isNullOrBlank() &&
@@ -489,8 +534,9 @@ fun FeedCommentsBottomSheet(
                                 avatarPath = if (isCommentMine) myIdentity?.avatarPath else commentPeer?.avatarPath
                             )
                             Surface(
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(4.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Column(
@@ -553,25 +599,26 @@ fun FeedCommentsBottomSheet(
                 OutlinedTextField(
                     value = commentDraft,
                     onValueChange = { if (it.length <= 280) commentDraft = it },
-                    placeholder = { Text("Ajouter un commentaire…") },
+                    placeholder = { Text("Commentaire privé…") },
                     maxLines = 3,
-                    shape = RoundedCornerShape(22.dp),
+                    shape = RoundedCornerShape(4.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                         unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
                         focusedBorderColor = SnapYellow,
-                        unfocusedBorderColor = Color.Transparent
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline
                     ),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("feed_comment_input")
                 )
                 Surface(
-                    shape = CircleShape,
+                    shape = RoundedCornerShape(4.dp),
                     color = if (commentDraft.isNotBlank()) SnapYellow else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, if (commentDraft.isNotBlank()) SnapYellow else MaterialTheme.colorScheme.outline),
                     modifier = Modifier
                         .size(48.dp)
-                        .clip(CircleShape)
+                        .clip(RoundedCornerShape(4.dp))
                         .clickable(enabled = commentDraft.isNotBlank()) {
                             onAddComment(commentDraft)
                             commentDraft = ""

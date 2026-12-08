@@ -1,8 +1,8 @@
 package fr.galaxie.quarrel.federation
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.util.Base64
+import fr.galaxie.quarrel.camera.PhotoProcessor
 import fr.galaxie.quarrel.crypto.HandleCodec
 import fr.galaxie.quarrel.crypto.NostrCrypto
 import fr.galaxie.quarrel.crypto.NostrSignedEvent
@@ -682,7 +682,7 @@ class FederationManager(
                     }
                 }
             } else {
-                if ((nxType == "like_post" || nxType == "comment_post" || nxType == "delete_comment_post") && !isMine && existingPeer?.isApproved != true) {
+                if ((nxType == "like_post" || nxType == "comment_post" || nxType == "delete_comment_post" || nxType == "comment_count_post") && !isMine && existingPeer?.isApproved != true) {
                     return false
                 }
                 if (!isMine && existingPeer == null) {
@@ -714,6 +714,8 @@ class FederationManager(
                 "delete_comment_post" -> json.optString("commentId", item.eventId)
                 "like_post" ->
                     "${json.optString("targetId")}:${json.optBoolean("liked", true)}:${json.optLong("ts", item.createdAtMillis)}"
+                "comment_count_post" ->
+                    "${json.optString("targetId")}:${json.optInt("count", 0)}:${json.optLong("ts", item.createdAtMillis)}"
                 "react" ->
                     "${json.optString("targetId")}:${json.optString("emoji")}:${json.optLong("ts", item.createdAtMillis)}"
                 "presence", "location", "profile", "avatar" ->
@@ -1057,6 +1059,21 @@ class FederationManager(
                             }
                         }
                         repository.deleteFeedCommentIfAuthorized(commentId, actorKeys)
+                    }
+                }
+                "comment_count_post" -> {
+                    val targetId = json.optString("targetId", "")
+                    val count = json.optInt("count", -1)
+                    if (targetId.isNotBlank() && count >= 0) {
+                        val senderKeys = buildSet {
+                            add(item.senderPubHex.trim().lowercase())
+                            existingPeer?.peerId?.trim()?.lowercase()?.let { add(it) }
+                            if (isMine) {
+                                add(me.peerId.trim().lowercase())
+                                me.nostrPublicKeyHex.trim().lowercase().takeIf { it.isNotBlank() }?.let { add(it) }
+                            }
+                        }
+                        repository.applyRemoteCommentCount(targetId, count, senderKeys)
                     }
                 }
                 "delete" -> {
@@ -1522,6 +1539,31 @@ class FederationManager(
             .distinct()
     }
 
+    private suspend fun resolvePrivateCommentRecipients(
+        post: fr.galaxie.quarrel.data.local.FeedPostEntity,
+        comment: fr.galaxie.quarrel.data.local.PostCommentEntity?,
+        myPubHex: String
+    ): List<String> {
+        val blockedHexes = repository.getBlockedPeersOnce()
+            .mapNotNull { it.nostrPubHex?.trim()?.lowercase() }
+            .toSet()
+        val targetHexes = mutableListOf<String>()
+        post.authorNostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+        repository.getPeerById(post.authorId)?.nostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+        if (comment != null) {
+            comment.authorNostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+            repository.getPeerById(comment.authorId)?.nostrPubHex?.takeIf { it.isNotBlank() }?.let { targetHexes.add(it) }
+        }
+        return (targetHexes + myPubHex)
+            .map { it.trim().lowercase() }
+            .filter { hex ->
+                hex.length == 64 &&
+                    hex.all { it in '0'..'9' || it in 'a'..'f' } &&
+                    hex !in blockedHexes
+            }
+            .distinct()
+    }
+
     suspend fun broadcastPostCommentToServers(
         post: fr.galaxie.quarrel.data.local.FeedPostEntity,
         comment: fr.galaxie.quarrel.data.local.PostCommentEntity
@@ -1540,7 +1582,8 @@ class FederationManager(
             put("ts", comment.timestamp)
         }.toString()
 
-        val recipientKeys = resolveFeedActionRecipients(post, me.nostrPublicKeyHex)
+        // Private: only the post author (and my own devices) receive comment text
+        val recipientKeys = resolvePrivateCommentRecipients(post, null, me.nostrPublicKeyHex)
         publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
             NostrCrypto.createGiftWrappedEvent(
                 senderPrivHex = me.nostrPrivateKeyHex,
@@ -1553,7 +1596,8 @@ class FederationManager(
 
     suspend fun broadcastDeleteCommentToServers(
         post: fr.galaxie.quarrel.data.local.FeedPostEntity,
-        commentId: String
+        commentId: String,
+        comment: fr.galaxie.quarrel.data.local.PostCommentEntity? = null
     ) = withContext(Dispatchers.IO) {
         val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
         if (relays.isEmpty()) return@withContext
@@ -1564,6 +1608,33 @@ class FederationManager(
             put("nx", "delete_comment_post")
             put("commentId", commentId)
             put("postId", post.id)
+            put("ts", System.currentTimeMillis())
+        }.toString()
+
+        val recipientKeys = resolvePrivateCommentRecipients(post, comment, me.nostrPublicKeyHex)
+        publishPerRecipientInParallel(relays, recipientKeys) { recipientHex ->
+            NostrCrypto.createGiftWrappedEvent(
+                senderPrivHex = me.nostrPrivateKeyHex,
+                recipientPubHex = recipientHex,
+                content = payload,
+                rumorTags = listOf(listOf("p", recipientHex))
+            )
+        }
+    }
+
+    suspend fun broadcastCommentCountToServers(
+        post: fr.galaxie.quarrel.data.local.FeedPostEntity,
+        count: Int
+    ) = withContext(Dispatchers.IO) {
+        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        if (relays.isEmpty()) return@withContext
+        val me = repository.getOrCreateIdentity()
+        if (me.nostrPrivateKeyHex.isBlank()) return@withContext
+
+        val payload = JSONObject().apply {
+            put("nx", "comment_count_post")
+            put("targetId", post.id)
+            put("count", count.coerceAtLeast(0))
             put("ts", System.currentTimeMillis())
         }.toString()
 
@@ -2177,7 +2248,7 @@ class FederationManager(
 
     internal fun compressForEncryptedRelay(jpegBytes: ByteArray, maxBytes: Int = 26_000): ByteArray {
         return runCatching {
-            val raw = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+            val raw = PhotoProcessor.decodeSampledBitmapFromBytes(jpegBytes, maxDimension = 640, preferRgb565 = true)
                 ?: return jpegBytes.takeIf { it.size <= maxBytes } ?: ByteArray(0)
             var bestBytes = ByteArray(0)
             for (maxDim in listOf(640, 480, 360, 260, 180)) {

@@ -31,7 +31,10 @@ object OsmMapTileStore {
         .build()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val memoryCache = LruCache<String, ImageBitmap>(120)
+    private val memoryCache = LruCache<String, ImageBitmap>(32)
+    private val tileDecodeOptions = BitmapFactory.Options().apply {
+        inPreferredConfig = Bitmap.Config.RGB_565
+    }
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val downloadSemaphore = Semaphore(5)
     private val cleanedLegacyCache = AtomicBoolean(false)
@@ -82,7 +85,9 @@ object OsmMapTileStore {
         val cacheDir = File(context.cacheDir, "osm_map_tiles_v1").apply { mkdirs() }
         val diskFile = File(cacheDir, "$key.png")
         if (diskFile.exists() && diskFile.length() > 128L) {
-            val decoded = runCatching { BitmapFactory.decodeFile(diskFile.absolutePath) }.getOrNull()
+            val decoded = runCatching {
+                BitmapFactory.decodeFile(diskFile.absolutePath, tileDecodeOptions)
+            }.getOrNull()
             if (decoded != null) return decoded
             diskFile.delete()
         }
@@ -112,7 +117,7 @@ object OsmMapTileStore {
 
                 if (bytes != null && bytes.size > 128) {
                     val bmp = runCatching {
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, tileDecodeOptions)
                     }.getOrNull()
                     if (bmp != null) {
                         runCatching { diskFile.writeBytes(bytes) }

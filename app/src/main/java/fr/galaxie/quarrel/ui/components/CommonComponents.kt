@@ -75,7 +75,6 @@ import fr.galaxie.quarrel.ui.theme.AmberPulse
 import fr.galaxie.quarrel.ui.theme.CyberEmerald
 import fr.galaxie.quarrel.ui.theme.DiscordDnd
 import fr.galaxie.quarrel.ui.theme.DiscordGreen
-import fr.galaxie.quarrel.ui.theme.DiscordIdle
 import fr.galaxie.quarrel.ui.theme.DiscordOfflineGray
 import fr.galaxie.quarrel.ui.theme.QuarrelCyan
 import fr.galaxie.quarrel.ui.theme.QuarrelOlive
@@ -99,9 +98,9 @@ fun QuarrelLogo(
     if (showBadge) {
         Surface(
             modifier = modifier.size(size),
-            shape = RoundedCornerShape(size * 0.28f),
+            shape = RoundedCornerShape(6.dp),
             color = Color(0xFF0E1114),
-            border = BorderStroke(1.5.dp, QuarrelOlive.copy(alpha = 0.45f))
+            border = BorderStroke(1.dp, QuarrelOlive.copy(alpha = 0.5f))
         ) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -303,15 +302,16 @@ fun StreakBadge(
     val fgColor = if (isExpiringSoon) WarmCoral else AmberPulse
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(50),
-        color = bgColor
+        shape = RoundedCornerShape(4.dp),
+        color = bgColor,
+        border = BorderStroke(0.75.dp, fgColor.copy(alpha = 0.35f))
     ) {
         Text(
-            text = if (isExpiringSoon) "⌛ 🔥 $streakCount" else "🔥 $streakCount",
+            text = if (isExpiringSoon) "⌛ $streakCount" else "$streakCount j",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
             color = fgColor,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
 }
@@ -352,7 +352,7 @@ fun ActivityCustomIcon(
         Box(
             modifier = modifier
                 .size(size + 6.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(4.dp))
                 .background(tint.copy(alpha = 0.20f)),
             contentAlignment = Alignment.Center
         ) {
@@ -399,9 +399,9 @@ fun ActivityStatusPill(
     val accent = activityAccentColor(activityType)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(50),
+        shape = RoundedCornerShape(4.dp),
         color = accent.copy(alpha = if (compact) 0.14f else 0.15f),
-        border = BorderStroke(0.75.dp, accent.copy(alpha = 0.30f))
+        border = BorderStroke(0.75.dp, accent.copy(alpha = 0.35f))
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -453,9 +453,9 @@ fun ActivityRichCard(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = accent.copy(alpha = 0.11f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f))
+        shape = RoundedCornerShape(4.dp),
+        color = accent.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))
     ) {
         Row(
             modifier = Modifier
@@ -467,9 +467,9 @@ fun ActivityRichCard(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(4.dp))
                     .background(accent.copy(alpha = 0.18f))
-                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(4.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 ActivityCustomIcon(
@@ -499,7 +499,7 @@ fun ActivityRichCard(
                     )
                     if (elapsed.isNotBlank()) {
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(3.dp),
                             color = accent.copy(alpha = 0.18f)
                         ) {
                             Text(
@@ -551,10 +551,11 @@ fun ScorePill(
 ) {
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(4.dp))
             .let { if (onClick != null) it.clickable(onClick = onClick) else it },
-        shape = RoundedCornerShape(50),
-        color = QuarrelOlive.copy(alpha = 0.20f)
+        shape = RoundedCornerShape(4.dp),
+        color = QuarrelOlive.copy(alpha = 0.20f),
+        border = BorderStroke(1.dp, QuarrelOlive.copy(alpha = 0.4f))
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
@@ -589,8 +590,9 @@ fun P2pStatusStrip(
     val isReady = status.isListening || federationMessage != null
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(50),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+        shape = RoundedCornerShape(4.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Row(
             modifier = Modifier
@@ -662,9 +664,10 @@ fun P2pStatusStrip(
 fun E2eePill(modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(3.dp))
             .background(CyberEmerald.copy(alpha = 0.12f))
-            .padding(horizontal = 9.dp, vertical = 3.dp),
+            .border(0.75.dp, CyberEmerald.copy(alpha = 0.35f), RoundedCornerShape(3.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(

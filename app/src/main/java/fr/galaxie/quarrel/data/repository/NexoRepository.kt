@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import fr.galaxie.quarrel.camera.PhotoProcessor
 import fr.galaxie.quarrel.crypto.CryptoManager
 import fr.galaxie.quarrel.crypto.HandleCodec
 import fr.galaxie.quarrel.crypto.NostrCrypto
@@ -34,6 +35,9 @@ import fr.galaxie.quarrel.notifications.NexoNotificationHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -48,14 +52,23 @@ import java.util.UUID
 @OptIn(ExperimentalCoroutinesApi::class)
 class NexoRepository(
     private val context: Context,
-    @Suppress("UNUSED_PARAMETER") initialDatabase: NexoDatabase,
+    private val initialDatabase: NexoDatabase,
     val identityStore: IdentityStore
 ) {
-    private fun currentDb(): NexoDatabase =
-        NexoDatabase.getInstance(context, identityStore.currentDbName)
+    private val isFixedInMemoryDb: Boolean =
+        initialDatabase.openHelper.databaseName == null
 
-    private val activeDbFlow: Flow<NexoDatabase> = identityStore.activeDbNameFlow
-        .map { dbName -> NexoDatabase.getInstance(context, dbName) }
+    private fun currentDb(): NexoDatabase =
+        if (isFixedInMemoryDb) initialDatabase
+        else NexoDatabase.getInstance(context, identityStore.currentDbName)
+
+    private val activeDbFlow: Flow<NexoDatabase> =
+        if (isFixedInMemoryDb) {
+            kotlinx.coroutines.flow.flowOf(initialDatabase)
+        } else {
+            identityStore.activeDbNameFlow
+                .map { dbName -> NexoDatabase.getInstance(context, dbName) }
+        }
 
     private val peerDao: PeerDao get() = currentDb().peerDao()
     private val chatDao: ChatMessageDao get() = currentDb().chatMessageDao()
@@ -84,10 +97,15 @@ class NexoRepository(
     val pendingPeersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observePendingPeers() }
     val blockedPeersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observeBlockedPeers() }
     val peersFlow: Flow<List<PeerEntity>> = activeDbFlow.flatMapLatest { it.peerDao().observeApprovedPeers() }
-    val allMessagesFlow: Flow<List<ChatMessageEntity>> = activeDbFlow.flatMapLatest { it.chatMessageDao().observeAllMessages() }
+    val latestMessagesFlow: Flow<List<ChatMessageEntity>> = activeDbFlow
+        .flatMapLatest { it.chatMessageDao().observeLatestMessagesPerPeer() }
+        .map { list -> list.distinctBy { it.peerId } }
     val pendingOutboxCountFlow: Flow<Int> = activeDbFlow.flatMapLatest { it.outboxDao().observeTotalPendingCount() }
     val serversFlow: Flow<List<ServerEntity>> = activeDbFlow.flatMapLatest { it.serverDao().observeAllServers() }
     val allFeedCommentsFlow: Flow<List<PostCommentEntity>> = activeDbFlow.flatMapLatest { it.postCommentDao().observeAllComments() }
+
+    private val _authorCommentCountEvents = MutableSharedFlow<Pair<String, Int>>(extraBufferCapacity = 32)
+    val authorCommentCountEvents: SharedFlow<Pair<String, Int>> = _authorCommentCountEvents.asSharedFlow()
 
     fun observeApprovedFriendsFeed(myPeerId: String, myNostrPubHex: String): Flow<List<FeedPostEntity>> =
         activeDbFlow.flatMapLatest { it.feedPostDao().observeApprovedFriendsFeed(myPeerId, myNostrPubHex) }
@@ -209,7 +227,8 @@ class NexoRepository(
         val file = File(path)
         if (!file.exists()) return@withContext null
         runCatching {
-            val bmp = BitmapFactory.decodeFile(path) ?: return@runCatching null
+            val bmp = PhotoProcessor.decodeSampledBitmapFromFile(path, maxDimension = 320, preferRgb565 = true)
+                ?: return@runCatching null
             val small = scaleSquareAvatar(bmp, 128)
             val out = ByteArrayOutputStream()
             small.compress(Bitmap.CompressFormat.JPEG, 60, out)
@@ -503,7 +522,8 @@ class NexoRepository(
         val file = File(path)
         if (!file.exists()) return@withContext null
         runCatching {
-            val bmp = BitmapFactory.decodeFile(path) ?: return@runCatching null
+            val bmp = PhotoProcessor.decodeSampledBitmapFromFile(path, maxDimension = 320, preferRgb565 = true)
+                ?: return@runCatching null
             val small = scaleSquareAvatar(bmp, 128)
             val out = ByteArrayOutputStream()
             small.compress(Bitmap.CompressFormat.JPEG, 60, out)
@@ -730,7 +750,8 @@ class NexoRepository(
             val file = File(path)
             if (!file.exists()) return@withContext null
             runCatching {
-                val raw = BitmapFactory.decodeFile(path) ?: return@runCatching null
+                val raw = PhotoProcessor.decodeSampledBitmapFromFile(path, maxDimension = 240, preferRgb565 = true)
+                    ?: return@runCatching null
                 val maxDim = 160
                 val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).coerceAtLeast(1).toFloat()
                 val scaled = if (scale < 1f) {
@@ -776,9 +797,10 @@ class NexoRepository(
 
     fun stripImageMetadata(jpegBytes: ByteArray): ByteArray {
         return runCatching {
-            val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return jpegBytes
+            val bmp = PhotoProcessor.decodeSampledBitmapFromBytes(jpegBytes, maxDimension = 1440, preferRgb565 = true)
+                ?: return jpegBytes
             val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            bmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
             bmp.recycle()
             out.toByteArray()
         }.getOrDefault(jpegBytes)
@@ -1586,6 +1608,18 @@ class NexoRepository(
                             }
                             return true
                         }
+                        "comment_count_post" -> {
+                            val targetId = json.optString("targetId", "")
+                            val count = json.optInt("count", -1)
+                            if (targetId.isNotBlank() && count >= 0) {
+                                val senderKeys = buildSet {
+                                    add(senderId.trim().lowercase())
+                                    peer.nostrPubHex?.trim()?.lowercase()?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                }
+                                applyRemoteCommentCount(targetId, count, senderKeys)
+                            }
+                            return true
+                        }
                         "location" -> {
                             val ts = json.optLong("ts", System.currentTimeMillis())
                             val fresh = (System.currentTimeMillis() - ts) < LOCATION_TTL_MS
@@ -1981,6 +2015,19 @@ class NexoRepository(
         return if (caption.isNotEmpty() || hasImage) caption else null
     }
 
+    private fun isPostAuthoredByMe(post: FeedPostEntity, me: LocalIdentity): Boolean {
+        return post.authorId == me.peerId ||
+            (!post.authorNostrPubHex.isNullOrBlank() &&
+                post.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true))
+    }
+
+    private fun isPostAuthoredBy(post: FeedPostEntity, actorKeys: Set<String>): Boolean {
+        val normalized = actorKeys.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        if (normalized.isEmpty()) return false
+        return post.authorId.trim().lowercase() in normalized ||
+            (post.authorNostrPubHex?.trim()?.lowercase()?.let { it in normalized } == true)
+    }
+
     suspend fun addLocalFeedComment(postId: String, rawText: String): Pair<FeedPostEntity, PostCommentEntity>? {
         val post = feedDao.getPostById(postId) ?: return null
         val cleaned = rawText.trim().take(280)
@@ -1996,7 +2043,14 @@ class NexoRepository(
             timestamp = System.currentTimeMillis()
         )
         postCommentDao.insertComment(comment)
-        return post to comment
+        val localCount = postCommentDao.getCommentCountForPost(postId)
+        val nextCount = if (isPostAuthoredByMe(post, me)) {
+            localCount
+        } else {
+            maxOf(post.commentsCount + 1, localCount)
+        }
+        feedDao.updateCommentsCount(postId, nextCount)
+        return post.copy(commentsCount = nextCount) to comment
     }
 
     suspend fun saveIncomingFeedComment(
@@ -2014,6 +2068,11 @@ class NexoRepository(
         val me = getOrCreateIdentity()
         val isFromMe = senderId == me.peerId ||
             (!senderPubHex.isNullOrBlank() && senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true))
+        val isPostAuthor = isPostAuthoredByMe(post, me)
+        // Only the post author and the comment author are allowed to store/read comment contents
+        if (!isPostAuthor && !isFromMe) {
+            return false
+        }
         val comment = PostCommentEntity(
             id = commentId,
             postId = postId,
@@ -2024,7 +2083,15 @@ class NexoRepository(
             timestamp = timestamp
         )
         val rowId = postCommentDao.insertComment(comment)
-        return rowId != -1L && post.id == postId
+        if (rowId == -1L) return false
+        val localCount = postCommentDao.getCommentCountForPost(postId)
+        if (isPostAuthor) {
+            feedDao.updateCommentsCount(postId, localCount)
+            _authorCommentCountEvents.tryEmit(postId to localCount)
+        } else {
+            feedDao.updateCommentsCount(postId, maxOf(post.commentsCount, localCount))
+        }
+        return true
     }
 
     suspend fun deleteFeedCommentIfAuthorized(commentId: String, actorKeys: Set<String>): Boolean {
@@ -2033,12 +2100,30 @@ class NexoRepository(
         val normalizedActors = actorKeys.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
         val isCommentAuthor = comment.authorId.trim().lowercase() in normalizedActors ||
             (comment.authorNostrPubHex?.trim()?.lowercase()?.let { it in normalizedActors } == true)
-        val isPostAuthor = post != null && (
-            post.authorId.trim().lowercase() in normalizedActors ||
-                (post.authorNostrPubHex?.trim()?.lowercase()?.let { it in normalizedActors } == true)
-            )
+        val isPostAuthor = post != null && isPostAuthoredBy(post, normalizedActors)
         if (!isCommentAuthor && !isPostAuthor) return false
         postCommentDao.deleteCommentById(commentId)
+        if (post != null) {
+            val me = getOrCreateIdentity()
+            val localCount = postCommentDao.getCommentCountForPost(post.id)
+            if (isPostAuthoredByMe(post, me)) {
+                feedDao.updateCommentsCount(post.id, localCount)
+                _authorCommentCountEvents.tryEmit(post.id to localCount)
+            } else {
+                val decremented = maxOf(localCount, (post.commentsCount - 1).coerceAtLeast(0))
+                feedDao.updateCommentsCount(post.id, decremented)
+            }
+        }
+        return true
+    }
+
+    suspend fun applyRemoteCommentCount(postId: String, count: Int, senderKeys: Set<String>): Boolean {
+        if (postId.isBlank() || count < 0) return false
+        val post = feedDao.getPostById(postId) ?: return false
+        if (!isPostAuthoredBy(post, senderKeys)) return false
+        val localCount = postCommentDao.getCommentCountForPost(postId)
+        val safeCount = maxOf(count.coerceAtLeast(0), localCount)
+        feedDao.updateCommentsCount(postId, safeCount)
         return true
     }
 

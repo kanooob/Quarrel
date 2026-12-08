@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -200,11 +199,8 @@ fun ChatDetailScreen(
         if (uri != null) {
             scope.launch {
                 val jpegBytes = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)?.let { raw ->
-                            val scaled = PhotoProcessor.rotateAndScaleBitmap(raw, 0f, false, 720)
-                            PhotoProcessor.applyFilterAndEncodeJpeg(scaled, PhotoFilter.ORIGINAL, false)
-                        }
+                    PhotoProcessor.decodeSampledBitmapFromUri(context, uri, 720, preferRgb565 = false)?.let { scaled ->
+                        PhotoProcessor.applyFilterAndEncodeJpeg(scaled, PhotoFilter.ORIGINAL, false)
                     }
                 }
                 if (jpegBytes != null) {
@@ -523,7 +519,7 @@ fun ChatDetailScreen(
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier
                                                 .size(40.dp)
-                                                .clip(RoundedCornerShape(8.dp))
+                                                .clip(RoundedCornerShape(4.dp))
                                                 .clickable { zoomedImageFile = draftImgFile }
                                         )
                                     }
@@ -584,7 +580,7 @@ fun ChatDetailScreen(
                                 .weight(1f)
                                 .testTag("chat_message_input"),
                             maxLines = 4,
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                                 unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -648,7 +644,7 @@ fun ChatDetailScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
                     ) {
                         Row(
@@ -672,7 +668,7 @@ fun ChatDetailScreen(
                     }
                     if (peer != null && !peer.isGroup && !peer.allowPhotos) {
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
                         ) {
                             Row(
@@ -697,10 +693,10 @@ fun ChatDetailScreen(
                     if (peer != null && showStreaks && activeStreak > 0) {
                         if (expiringStreak) {
                             Surface(
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 color = WarmCoral.copy(alpha = 0.16f),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
+                                    .clip(RoundedCornerShape(6.dp))
                                     .let { m -> if (onOpenCameraForPeer != null) m.clickable(onClick = onOpenCameraForPeer) else m }
                                     .testTag("chat_streak_expiring_banner")
                             ) {
@@ -719,7 +715,7 @@ fun ChatDetailScreen(
                             }
                         } else if (peer.streakUpdatedDay == todayDay) {
                             Surface(
-                                shape = RoundedCornerShape(50),
+                                shape = RoundedCornerShape(6.dp),
                                 color = AmberPulse.copy(alpha = 0.14f),
                                 modifier = Modifier.testTag("chat_streak_validated_banner")
                             ) {
@@ -923,11 +919,11 @@ private fun MessageActionRow(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(6.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -1075,10 +1071,10 @@ private fun ChatBubbleItem(
         ) {
         Surface(
             shape = RoundedCornerShape(
-                topStart = 17.dp,
-                topEnd = 17.dp,
-                bottomStart = if (isMe) 17.dp else 5.dp,
-                bottomEnd = if (isMe) 5.dp else 17.dp
+                topStart = 6.dp,
+                topEnd = 6.dp,
+                bottomStart = if (isMe) 6.dp else 2.dp,
+                bottomEnd = if (isMe) 2.dp else 6.dp
             ),
             color = when {
                 message.isDeleted -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
@@ -1089,10 +1085,10 @@ private fun ChatBubbleItem(
                 .widthIn(max = 300.dp)
                 .clip(
                     RoundedCornerShape(
-                        topStart = 17.dp,
-                        topEnd = 17.dp,
-                        bottomStart = if (isMe) 17.dp else 5.dp,
-                        bottomEnd = if (isMe) 5.dp else 17.dp
+                        topStart = 6.dp,
+                        topEnd = 6.dp,
+                        bottomStart = if (isMe) 6.dp else 2.dp,
+                        bottomEnd = if (isMe) 2.dp else 6.dp
                     )
                 )
                 .combinedClickable(
@@ -1121,7 +1117,7 @@ private fun ChatBubbleItem(
                 val replyFile = resolvedReplyImagePath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
                 if (!message.isDeleted && !hideNow && (!message.replyPreview.isNullOrBlank() || replyFile != null)) {
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(4.dp),
                         color = Color.Black.copy(alpha = 0.22f),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -1137,7 +1133,7 @@ private fun ChatBubbleItem(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .size(44.dp)
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(RoundedCornerShape(4.dp))
                                         .clickable { onImageClick(replyFile) }
                                 )
                             }
@@ -1188,7 +1184,7 @@ private fun ChatBubbleItem(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 120.dp, max = 240.dp)
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .clip(RoundedCornerShape(6.dp))
                                     .clickable { onImageClick(file) },
                                 contentScale = ContentScale.Crop
                             )
@@ -1256,10 +1252,10 @@ private fun ChatBubbleItem(
             ) {
                 reactionsMap.forEach { (emoji, count) ->
                     Surface(
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(6.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(6.dp))
                             .clickable { onReactionClick(emoji) }
                     ) {
                         Text(

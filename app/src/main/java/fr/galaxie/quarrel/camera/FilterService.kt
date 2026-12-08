@@ -2,12 +2,12 @@ package fr.galaxie.quarrel.camera
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class ExternalLensPackItem(
@@ -31,7 +31,7 @@ object FilterService {
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    private val stickerCache = ConcurrentHashMap<String, Bitmap>()
+    private val stickerCache = LruCache<String, Bitmap>(8)
 
     val availableLensStickers: List<ExternalLensPackItem> = listOf(
         ExternalLensPackItem("cool", "Lunettes", "😎", "1F60E"),
@@ -45,7 +45,7 @@ object FilterService {
     )
 
     suspend fun fetchLensStickerBitmap(item: ExternalLensPackItem): Bitmap? = withContext(Dispatchers.IO) {
-        stickerCache[item.id]?.let { if (!it.isRecycled) return@withContext it }
+        stickerCache.get(item.id)?.let { if (!it.isRecycled) return@withContext it }
         runCatching {
             val req = Request.Builder()
                 .url(item.imageUrl)
@@ -54,7 +54,7 @@ object FilterService {
                 if (!resp.isSuccessful) return@runCatching null
                 val bytes = resp.body?.bytes() ?: return@runCatching null
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also { bmp ->
-                    stickerCache[item.id] = bmp
+                    stickerCache.put(item.id, bmp)
                 }
             }
         }.getOrNull()

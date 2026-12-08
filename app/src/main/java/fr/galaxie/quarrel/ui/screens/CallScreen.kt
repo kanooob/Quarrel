@@ -164,7 +164,7 @@ fun CallScreen(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Surface(
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(6.dp),
                 color = CyberEmerald.copy(alpha = 0.14f),
                 border = BorderStroke(1.dp, CyberEmerald.copy(alpha = 0.35f))
             ) {
@@ -240,7 +240,7 @@ fun CallScreen(
                     )
                     if (callState.phase == CallPhase.ACTIVE && callState.isMuted) {
                         Surface(
-                            shape = RoundedCornerShape(50),
+                            shape = RoundedCornerShape(6.dp),
                             color = WarmCoral.copy(alpha = 0.18f)
                         ) {
                             Text(

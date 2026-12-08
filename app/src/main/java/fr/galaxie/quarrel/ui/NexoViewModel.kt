@@ -100,16 +100,20 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val peers: StateFlow<List<PeerEntity>> = repository.approvedPeersFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val isPeersLoaded: StateFlow<Boolean> = repository.approvedPeersFlow
+        .map { true }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val pendingServerPeers: StateFlow<List<PeerEntity>> = repository.pendingPeersFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val blockedPeers: StateFlow<List<PeerEntity>> = repository.blockedPeersFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val servers: StateFlow<List<ServerEntity>> = repository.serversFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val feedPosts: StateFlow<List<FeedPostEntity>> = repository.identityFlow
@@ -117,17 +121,29 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { me ->
             repository.observeApprovedFriendsFeed(me.peerId, me.nostrPublicKeyHex)
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val isFeedLoaded: StateFlow<Boolean> = repository.identityFlow
+        .filterNotNull()
+        .flatMapLatest { me ->
+            repository.observeApprovedFriendsFeed(me.peerId, me.nostrPublicKeyHex).map { true }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val feedComments: StateFlow<Map<String, List<PostCommentEntity>>> = repository.allFeedCommentsFlow
         .map { comments -> comments.groupBy { it.postId } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
-    val allMessages: StateFlow<List<ChatMessageEntity>> = repository.allMessagesFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val latestMessages: StateFlow<List<ChatMessageEntity>> = repository.latestMessagesFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val isMessagesLoaded: StateFlow<Boolean> = repository.latestMessagesFlow
+        .map { true }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val pendingOutboxCount: StateFlow<Int> = repository.pendingOutboxCountFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
     val p2pStatus: StateFlow<P2pStatus> = p2pEngine.status
     val federationSyncState: StateFlow<FederationSyncState> = federationManager.syncState
@@ -241,6 +257,20 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                         federationManager.syncAllServers()
                     }
                 }
+        }
+        viewModelScope.launch {
+            repository.authorCommentCountEvents.collect { (postId, count) ->
+                val post = repository.getPostById(postId) ?: return@collect
+                val ctrlPayload = JSONObject().apply {
+                    put("ctrl", "comment_count_post")
+                    put("targetId", postId)
+                    put("count", count.coerceAtLeast(0))
+                }
+                for (peer in resolveP2pTargetsForFeedAction(post)) {
+                    p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload, queueIfOffline = true)
+                }
+                federationManager.broadcastCommentCountToServers(post, count)
+            }
         }
     }
 
@@ -1774,43 +1804,6 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         _pendingChatReply.value = null
     }
 
-    fun openReplyFromFeedPost(
-        post: FeedPostEntity,
-        existingPeer: PeerEntity?,
-        onNavigateToChat: (String) -> Unit
-    ) {
-        viewModelScope.launch {
-            val targetPeerId = when {
-                existingPeer != null -> existingPeer.peerId
-                !post.authorNostrPubHex.isNullOrBlank() -> {
-                    repository.addOrUpdateNostrContact(
-                        pubHex = post.authorNostrPubHex,
-                        displayName = post.authorName.takeIf { it.isNotBlank() },
-                        handle = null,
-                        isApproved = true
-                    ).peerId
-                }
-                else -> post.authorId
-            }
-
-            val localImg = post.imagePath
-                ?.takeIf { java.io.File(it).exists() }
-                ?: repository.downloadUrlToMediaFile(post.remoteImageUrl)
-
-            val preview = post.caption.trim()
-                .ifBlank { if (localImg != null) "📷 Photo" else "Moment partagé" }
-                .take(64)
-
-            _pendingChatReply.value = PendingChatReply(
-                peerId = targetPeerId,
-                replyToId = post.id,
-                previewText = preview,
-                imagePath = localImg
-            )
-            onNavigateToChat(targetPeerId)
-        }
-    }
-
     // --- Messaging & Message Actions (Send, Reply, Edit, Delete, React) ---
     fun sendChatMessage(
         peerId: String,
@@ -2254,21 +2247,65 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun resolvePrivateP2pTargetsForComment(
+        post: FeedPostEntity,
+        comment: PostCommentEntity? = null
+    ): List<PeerEntity> {
+        val me = repository.getOrCreateIdentity()
+        val allPeers = repository.getAllPeersOnce()
+        return allPeers.filter { peer ->
+            if (peer.isGroup || !peer.isApproved || peer.isBlocked || peer.publicKeyBase64.isBlank()) {
+                return@filter false
+            }
+            val matchesPostAuthor = peer.peerId == post.authorId ||
+                (!post.authorNostrPubHex.isNullOrBlank() &&
+                    peer.nostrPubHex.equals(post.authorNostrPubHex, ignoreCase = true))
+            val matchesCommentAuthor = comment != null && (
+                peer.peerId == comment.authorId ||
+                    (!comment.authorNostrPubHex.isNullOrBlank() &&
+                        peer.nostrPubHex.equals(comment.authorNostrPubHex, ignoreCase = true))
+                )
+            val isSelf = peer.peerId == me.peerId ||
+                (me.nostrPublicKeyHex.isNotBlank() && peer.nostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true))
+            !isSelf && (matchesPostAuthor || matchesCommentAuthor)
+        }
+    }
+
     fun addCommentToPost(postId: String, rawText: String) {
         if (rawText.isBlank()) return
         viewModelScope.launch {
+            val me = repository.getOrCreateIdentity()
             val (post, comment) = repository.addLocalFeedComment(postId, rawText) ?: return@launch
-            val ctrlPayload = JSONObject().apply {
-                put("ctrl", "comment_post")
-                put("id", comment.id)
-                put("postId", post.id)
-                put("text", comment.text)
-                put("ts", comment.timestamp)
+            val isMyPost = post.authorId == me.peerId ||
+                (!post.authorNostrPubHex.isNullOrBlank() &&
+                    post.authorNostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true))
+
+            if (isMyPost) {
+                // Only sync full comment to my own other Nostr devices; broadcast count-only to audience
+                federationManager.broadcastPostCommentToServers(post, comment)
+                val countPayload = JSONObject().apply {
+                    put("ctrl", "comment_count_post")
+                    put("targetId", post.id)
+                    put("count", post.commentsCount.coerceAtLeast(0))
+                }
+                for (peer in resolveP2pTargetsForFeedAction(post)) {
+                    p2pEngine.sendControlPacketToPeer(peer.peerId, countPayload, queueIfOffline = true)
+                }
+                federationManager.broadcastCommentCountToServers(post, post.commentsCount)
+            } else {
+                // Private comment: send full content ONLY to the post author (+ my own Nostr devices)
+                val ctrlPayload = JSONObject().apply {
+                    put("ctrl", "comment_post")
+                    put("id", comment.id)
+                    put("postId", post.id)
+                    put("text", comment.text)
+                    put("ts", comment.timestamp)
+                }
+                for (peer in resolvePrivateP2pTargetsForComment(post)) {
+                    p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload, queueIfOffline = true)
+                }
+                federationManager.broadcastPostCommentToServers(post, comment)
             }
-            for (peer in resolveP2pTargetsForFeedAction(post)) {
-                p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload, queueIfOffline = true)
-            }
-            federationManager.broadcastPostCommentToServers(post, comment)
         }
     }
 
@@ -2276,6 +2313,7 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val me = repository.getOrCreateIdentity()
             val post = repository.getPostById(postId) ?: return@launch
+            val existingComment = repository.getCommentById(commentId)
             val actorKeys = buildSet {
                 add(me.peerId)
                 me.nostrPublicKeyHex.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -2287,10 +2325,10 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
                 put("commentId", commentId)
                 put("postId", postId)
             }
-            for (peer in resolveP2pTargetsForFeedAction(post)) {
+            for (peer in resolvePrivateP2pTargetsForComment(post, existingComment)) {
                 p2pEngine.sendControlPacketToPeer(peer.peerId, ctrlPayload, queueIfOffline = true)
             }
-            federationManager.broadcastDeleteCommentToServers(post, commentId)
+            federationManager.broadcastDeleteCommentToServers(post, commentId, existingComment)
             _feedbackMessage.value = "Commentaire supprimé"
         }
     }
