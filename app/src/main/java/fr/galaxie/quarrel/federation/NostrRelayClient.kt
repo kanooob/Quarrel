@@ -13,6 +13,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -23,6 +25,8 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class RelayInfo(
     val name: String,
@@ -56,18 +60,40 @@ data class NostrDirectoryProfile(
     val avatarBase64: String? = null
 )
 
+data class RelayHealth(
+    val consecutiveFailures: Int = 0,
+    val cooldownUntilMs: Long = 0L,
+    val lastSuccessAtMs: Long = 0L,
+    val lastLatencyMs: Long = 300L
+)
+
 class NostrRelayClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .writeTimeout(7, TimeUnit.SECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient = defaultHttpClient()
 ) {
+    companion object {
+        private const val MIN_COOLDOWN_MS = 15_000L
+        private const val MAX_COOLDOWN_MS = 120_000L
+
+        private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 8
+                    maxRequestsPerHost = 2
+                }
+            )
+            .connectionPool(ConnectionPool(3, 45, TimeUnit.SECONDS))
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(9, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
+            .build()
+    }
+
     private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private class LiveConnection(
-        val relayUrl: String
+        val relayUrl: String,
+        val epoch: Long
     ) {
         @Volatile var webSocket: WebSocket? = null
         @Volatile var isOpen: Boolean = false
@@ -77,7 +103,130 @@ class NostrRelayClient(
     }
 
     private val liveConnections = ConcurrentHashMap<String, LiveConnection>()
+    private val relayHealthMap = ConcurrentHashMap<String, RelayHealth>()
+    private val liveRotationCursor = AtomicInteger(0)
+    private val liveEpoch = AtomicLong(0L)
+
     @Volatile private var activeLiveKey: String = ""
+    @Volatile private var activeLiveRelayUrl: String? = null
+    @Volatile private var configuredLiveUrls: List<String> = emptyList()
+    @Volatile private var liveMyPubHex: String = ""
+    @Volatile private var liveOnEnvelope: ((String, NostrEncryptedEnvelope) -> Unit)? = null
+    @Volatile private var liveOnEphemeral: ((String, NostrEphemeralEvent) -> Unit)? = null
+
+    fun recordRelaySuccess(
+        relayUrl: String,
+        latencyMs: Long = 300L,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val key = normalizeRelayUrl(relayUrl)
+        val clampedLatency = latencyMs.coerceIn(10L, 15_000L)
+        relayHealthMap[key] = RelayHealth(
+            consecutiveFailures = 0,
+            cooldownUntilMs = 0L,
+            lastSuccessAtMs = nowMs,
+            lastLatencyMs = clampedLatency
+        )
+    }
+
+    fun recordRelayFailure(
+        relayUrl: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val key = normalizeRelayUrl(relayUrl)
+        val prev = relayHealthMap[key]
+        val nextFailures = (prev?.consecutiveFailures ?: 0) + 1
+        val cooldownMs = (MIN_COOLDOWN_MS shl (nextFailures - 1).coerceAtMost(3))
+            .coerceAtMost(MAX_COOLDOWN_MS)
+        relayHealthMap[key] = RelayHealth(
+            consecutiveFailures = nextFailures,
+            cooldownUntilMs = nowMs + cooldownMs,
+            lastSuccessAtMs = prev?.lastSuccessAtMs ?: 0L,
+            lastLatencyMs = prev?.lastLatencyMs ?: 5_000L
+        )
+    }
+
+    fun isRelayHealthy(relayUrl: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val key = normalizeRelayUrl(relayUrl)
+        val health = relayHealthMap[key] ?: return true
+        return nowMs >= health.cooldownUntilMs
+    }
+
+    fun rankRelaysByHealth(
+        urls: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<String> {
+        val normalized = urls.map { normalizeRelayUrl(it) }.distinct()
+        if (normalized.size <= 1) return normalized
+        val indexed = normalized.withIndex()
+        val healthy = indexed
+            .filter { nowMs >= (relayHealthMap[it.value]?.cooldownUntilMs ?: 0L) }
+            .sortedWith(
+                compareBy<IndexedValue<String>>(
+                    { relayHealthMap[it.value]?.consecutiveFailures ?: 0 },
+                    { relayHealthMap[it.value]?.lastLatencyMs ?: 300L },
+                    { it.index }
+                )
+            )
+            .map { it.value }
+        val cooledDown = indexed
+            .filter { nowMs < (relayHealthMap[it.value]?.cooldownUntilMs ?: 0L) }
+            .sortedWith(
+                compareBy<IndexedValue<String>>(
+                    { relayHealthMap[it.value]?.cooldownUntilMs ?: Long.MAX_VALUE },
+                    { relayHealthMap[it.value]?.consecutiveFailures ?: 0 },
+                    { it.index }
+                )
+            )
+            .map { it.value }
+        return healthy + cooledDown
+    }
+
+    fun pickNextRoundRobinOrder(
+        urls: List<String>,
+        cursor: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<String> {
+        val normalized = urls.map { normalizeRelayUrl(it) }.distinct()
+        if (normalized.size <= 1) return normalized
+        val offset = ((cursor % normalized.size) + normalized.size) % normalized.size
+        val rotated = List(normalized.size) { i -> normalized[(offset + i) % normalized.size] }
+        val healthy = rotated.filter { isRelayHealthy(it, nowMs) }
+        val cooledDown = rotated
+            .filterNot { isRelayHealthy(it, nowMs) }
+            .sortedBy { relayHealthMap[it]?.cooldownUntilMs ?: Long.MAX_VALUE }
+        return healthy + cooledDown
+    }
+
+    fun getActiveLiveRelayUrl(): String? = activeLiveRelayUrl
+
+    fun rotateLiveRelayIfUnhealthy(): String? {
+        val urls = configuredLiveUrls
+        val pubHex = liveMyPubHex
+        val onEnv = liveOnEnvelope
+        if (urls.isEmpty() || pubHex.length != 64 || onEnv == null) return null
+
+        val currentUrl = activeLiveRelayUrl
+        val currentConn = currentUrl?.let { liveConnections[it] }
+        if (currentUrl != null &&
+            currentConn != null &&
+            !currentConn.stopped &&
+            currentConn.isOpen &&
+            isRelayHealthy(currentUrl)
+        ) {
+            return currentUrl
+        }
+
+        val candidates = pickNextRoundRobinOrder(urls, liveRotationCursor.incrementAndGet())
+        val nextUrl = candidates.firstOrNull { it != currentUrl } ?: candidates.firstOrNull() ?: return null
+        val epoch = liveEpoch.incrementAndGet()
+        clearLiveConnections()
+        val conn = LiveConnection(nextUrl, epoch)
+        liveConnections[nextUrl] = conn
+        activeLiveRelayUrl = nextUrl
+        connectLiveRelay(conn, pubHex, onEnv, liveOnEphemeral, attempt = 0)
+        return nextUrl
+    }
 
     fun startLiveSubscriptions(
         relayUrls: List<String>,
@@ -92,22 +241,44 @@ class NostrRelayClient(
             return
         }
         val newKey = "$cleanPub|${normalizedUrls.sorted().joinToString(",")}"
+        val currentUrl = activeLiveRelayUrl
+        val currentConn = currentUrl?.let { liveConnections[it] }
         val alreadyHealthy = activeLiveKey == newKey &&
-            normalizedUrls.all { liveConnections[it]?.stopped == false }
+            currentUrl != null &&
+            currentUrl in normalizedUrls &&
+            currentConn != null &&
+            !currentConn.stopped &&
+            isRelayHealthy(currentUrl)
         if (alreadyHealthy) return
 
-        stopLiveSubscriptions()
+        clearLiveConnections()
+        val epoch = liveEpoch.incrementAndGet()
         activeLiveKey = newKey
+        configuredLiveUrls = normalizedUrls
+        liveMyPubHex = cleanPub
+        liveOnEnvelope = onEnvelope
+        liveOnEphemeral = onEphemeral
 
-        for (url in normalizedUrls) {
-            val conn = LiveConnection(url)
-            liveConnections[url] = conn
-            connectLiveRelay(conn, cleanPub, onEnvelope, onEphemeral)
-        }
+        // Keep only 1 persistent live WebSocket at a time to save RAM; automatically fails over to backups.
+        val primaryUrl = rankRelaysByHealth(normalizedUrls).first()
+        val conn = LiveConnection(primaryUrl, epoch)
+        liveConnections[primaryUrl] = conn
+        activeLiveRelayUrl = primaryUrl
+        connectLiveRelay(conn, cleanPub, onEnvelope, onEphemeral)
     }
 
     fun stopLiveSubscriptions() {
+        liveEpoch.incrementAndGet()
         activeLiveKey = ""
+        activeLiveRelayUrl = null
+        configuredLiveUrls = emptyList()
+        liveMyPubHex = ""
+        liveOnEnvelope = null
+        liveOnEphemeral = null
+        clearLiveConnections()
+    }
+
+    private fun clearLiveConnections() {
         val entries = liveConnections.values.toList()
         liveConnections.clear()
         for (conn in entries) {
@@ -130,14 +301,16 @@ class NostrRelayClient(
         onEphemeral: ((String, NostrEphemeralEvent) -> Unit)?,
         attempt: Int = 0
     ) {
-        if (conn.stopped) return
+        if (conn.stopped || conn.epoch != liveEpoch.get()) return
+        val connectStartMs = System.currentTimeMillis()
         val request = Request.Builder().url(conn.relayUrl).build()
         val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (conn.stopped) {
+                if (conn.stopped || conn.epoch != liveEpoch.get()) {
                     webSocket.close(1000, "stopped")
                     return
                 }
+                recordRelaySuccess(conn.relayUrl, System.currentTimeMillis() - connectStartMs)
                 conn.webSocket = webSocket
                 conn.isOpen = true
                 val nowSec = System.currentTimeMillis() / 1000L
@@ -153,7 +326,7 @@ class NostrRelayClient(
                         put("kinds", JSONArray(listOf(1059)))
                         put("#p", JSONArray(listOf(myPubHex)))
                         put("since", (nowSec - 180_000L).coerceAtLeast(0L))
-                        put("limit", 250)
+                        put("limit", 200)
                     })
                 }
                 val reqDm = JSONArray().apply {
@@ -163,7 +336,7 @@ class NostrRelayClient(
                         put("kinds", JSONArray(listOf(4)))
                         put("#p", JSONArray(listOf(myPubHex)))
                         put("since", (nowSec - 3_600L).coerceAtLeast(0L))
-                        put("limit", 100)
+                        put("limit", 80)
                     })
                 }
                 val reqEph = JSONArray().apply {
@@ -212,14 +385,18 @@ class NostrRelayClient(
                 conn.isOpen = false
                 conn.webSocket = null
                 failPendingOks(conn, "Relais déconnecté")
-                scheduleLiveReconnect(conn, myPubHex, onEnvelope, onEphemeral, attempt + 1)
+                if (code != 1000) {
+                    recordRelayFailure(conn.relayUrl)
+                }
+                scheduleLiveFailoverOrReconnect(conn, myPubHex, onEnvelope, onEphemeral, attempt + 1)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 conn.isOpen = false
                 conn.webSocket = null
                 failPendingOks(conn, t.localizedMessage ?: "Erreur WebSocket")
-                scheduleLiveReconnect(conn, myPubHex, onEnvelope, onEphemeral, attempt + 1)
+                recordRelayFailure(conn.relayUrl)
+                scheduleLiveFailoverOrReconnect(conn, myPubHex, onEnvelope, onEphemeral, attempt + 1)
             }
         })
         conn.webSocket = ws
@@ -234,23 +411,47 @@ class NostrRelayClient(
         }
     }
 
-    private fun scheduleLiveReconnect(
+    private fun scheduleLiveFailoverOrReconnect(
         conn: LiveConnection,
         myPubHex: String,
         onEnvelope: (String, NostrEncryptedEnvelope) -> Unit,
         onEphemeral: ((String, NostrEphemeralEvent) -> Unit)?,
         nextAttempt: Int
     ) {
-        if (conn.stopped) return
+        if (conn.stopped || conn.epoch != liveEpoch.get()) return
         conn.reconnectJob?.cancel()
         conn.reconnectJob = liveScope.launch {
-            val backoffMs = (1_500L shl nextAttempt.coerceAtMost(4)).coerceAtMost(20_000L)
-            delay(backoffMs)
-            if (!conn.stopped && isActive) {
+            val urls = configuredLiveUrls
+            val rotated = if (urls.size > 1) {
+                pickNextRoundRobinOrder(urls, liveRotationCursor.incrementAndGet())
+            } else {
+                urls
+            }
+            val nextUrl = rotated.firstOrNull { it != conn.relayUrl && isRelayHealthy(it) }
+                ?: rotated.firstOrNull { it != conn.relayUrl }
+                ?: conn.relayUrl
+            val switchingToHealthyBackup = nextUrl != conn.relayUrl && isRelayHealthy(nextUrl)
+            val delayMs = if (switchingToHealthyBackup) {
+                800L
+            } else {
+                (2_000L shl nextAttempt.coerceAtMost(3)).coerceAtMost(20_000L)
+            }
+            delay(delayMs)
+            if (conn.stopped || conn.epoch != liveEpoch.get() || !isActive) return@launch
+
+            if (nextUrl != conn.relayUrl) {
+                conn.stopped = true
+                liveConnections.remove(conn.relayUrl)
+                val nextConn = LiveConnection(nextUrl, conn.epoch)
+                liveConnections[nextUrl] = nextConn
+                activeLiveRelayUrl = nextUrl
+                connectLiveRelay(nextConn, myPubHex, onEnvelope, onEphemeral, attempt = 0)
+            } else {
                 connectLiveRelay(conn, myPubHex, onEnvelope, onEphemeral, nextAttempt)
             }
         }
     }
+
     fun normalizeRelayUrl(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         return when {
@@ -316,9 +517,13 @@ class NostrRelayClient(
 
     suspend fun fetchPrivateEnvelopes(
         relayUrl: String,
-        myPubHex: String
+        myPubHex: String,
+        sinceSeconds: Long? = null,
+        giftWrapLimit: Int = 400,
+        dmLimit: Int = 150
     ): Result<List<NostrEncryptedEnvelope>> = withContext(Dispatchers.IO) {
         if (myPubHex.isBlank()) return@withContext Result.success(emptyList())
+        val startMs = System.currentTimeMillis()
         val normalized = normalizeRelayUrl(relayUrl)
         val done = CompletableDeferred<Result<List<NostrEncryptedEnvelope>>>()
         val subGift = "nx_gw_${UUID.randomUUID().toString().take(8)}"
@@ -336,7 +541,8 @@ class NostrRelayClient(
                     put(JSONObject().apply {
                         put("kinds", JSONArray(listOf(1059)))
                         put("#p", JSONArray(listOf(myPubHex)))
-                        put("limit", 1000)
+                        if (sinceSeconds != null && sinceSeconds > 0L) put("since", sinceSeconds)
+                        put("limit", giftWrapLimit)
                     })
                 }
                 val reqIn = JSONArray().apply {
@@ -345,7 +551,8 @@ class NostrRelayClient(
                     put(JSONObject().apply {
                         put("kinds", JSONArray(listOf(4)))
                         put("#p", JSONArray(listOf(myPubHex)))
-                        put("limit", 250)
+                        if (sinceSeconds != null && sinceSeconds > 0L) put("since", sinceSeconds)
+                        put("limit", dmLimit)
                     })
                 }
                 val reqOut = JSONArray().apply {
@@ -354,7 +561,8 @@ class NostrRelayClient(
                     put(JSONObject().apply {
                         put("kinds", JSONArray(listOf(4)))
                         put("authors", JSONArray(listOf(myPubHex)))
-                        put("limit", 250)
+                        if (sinceSeconds != null && sinceSeconds > 0L) put("since", sinceSeconds)
+                        put("limit", dmLimit)
                     })
                 }
                 webSocket.send(reqGift.toString())
@@ -404,10 +612,17 @@ class NostrRelayClient(
         if (res == null) {
             ws.cancel()
             return@withContext if (envelopes.isNotEmpty()) {
+                recordRelaySuccess(normalized, System.currentTimeMillis() - startMs)
                 Result.success(envelopes.values.toList())
             } else {
+                recordRelayFailure(normalized)
                 Result.failure(Exception("Timeout relais $normalized"))
             }
+        }
+        res.onSuccess {
+            recordRelaySuccess(normalized, System.currentTimeMillis() - startMs)
+        }.onFailure {
+            recordRelayFailure(normalized)
         }
         return@withContext res
     }
@@ -744,14 +959,107 @@ class NostrRelayClient(
         }
     }
 
+    suspend fun fetchProfileByPubHex(
+        relayUrl: String,
+        pubHex: String
+    ): Result<NostrDirectoryProfile?> = withContext(Dispatchers.IO) {
+        val cleanHex = pubHex.trim().lowercase()
+        if (cleanHex.length != 64) return@withContext Result.success(null)
+        val normalized = normalizeRelayUrl(relayUrl)
+        val done = CompletableDeferred<Result<NostrDirectoryProfile?>>()
+        val subId = "nx_prof_${UUID.randomUUID().toString().take(8)}"
+        val events = mutableListOf<JSONObject>()
+
+        val request = Request.Builder().url(normalized).build()
+        val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val filter30078 = JSONObject().apply {
+                    put("kinds", JSONArray(listOf(30078)))
+                    put("authors", JSONArray(listOf(cleanHex)))
+                    put("#d", JSONArray(listOf("nexo-profile")))
+                    put("limit", 4)
+                }
+                val filterKind0 = JSONObject().apply {
+                    put("kinds", JSONArray(listOf(0)))
+                    put("authors", JSONArray(listOf(cleanHex)))
+                    put("limit", 4)
+                }
+                webSocket.send(JSONArray().apply {
+                    put("REQ")
+                    put(subId)
+                    put(filter30078)
+                    put(filterKind0)
+                }.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                runCatching {
+                    val arr = JSONArray(text)
+                    when (arr.optString(0)) {
+                        "EVENT" -> {
+                            val ev = arr.optJSONObject(2) ?: return
+                            if (ev.optString("pubkey").equals(cleanHex, ignoreCase = true)) {
+                                synchronized(events) { events.add(ev) }
+                            }
+                        }
+                        "EOSE", "CLOSED" -> {
+                            if (arr.optString(1) == subId && !done.isCompleted) {
+                                val resolved = synchronized(events) { pickBestAuthorProfile(events) }
+                                done.complete(Result.success(resolved))
+                                webSocket.close(1000, "done")
+                            }
+                        }
+                    }
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!done.isCompleted) {
+                    val resolved = synchronized(events) { pickBestAuthorProfile(events) }
+                    if (resolved != null) {
+                        done.complete(Result.success(resolved))
+                    } else {
+                        done.complete(Result.failure(t))
+                    }
+                }
+            }
+        })
+
+        val res = withTimeoutOrNull(4000L) { done.await() }
+        if (res == null) {
+            ws.cancel()
+            val resolved = synchronized(events) { pickBestAuthorProfile(events) }
+            return@withContext if (resolved != null) {
+                Result.success(resolved)
+            } else {
+                Result.failure(Exception("Timeout profil $normalized"))
+            }
+        }
+        res
+    }
+
+    private fun pickBestAuthorProfile(events: List<JSONObject>): NostrDirectoryProfile? {
+        if (events.isEmpty()) return null
+        val sorted = events.sortedWith(
+            compareByDescending<JSONObject> { it.optInt("kind", -1) == 30078 }
+                .thenByDescending { it.optLong("created_at", 0L) }
+                .thenByDescending { it.optString("id") }
+        )
+        for (ev in sorted) {
+            parseAuthorProfileEvent(ev)?.let { return it }
+        }
+        return null
+    }
+
     suspend fun publishEvent(
         relayUrl: String,
         signedEvent: NostrSignedEvent
     ): Result<String> = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
         val normalized = normalizeRelayUrl(relayUrl)
         val eventId = signedEvent.id
 
-        // Reuse already-open persistent live socket when ready for lowest latency
+        // Reuse already-open persistent live socket when ready for lowest latency and zero extra RAM
         val liveConn = liveConnections[normalized]
         val liveWs = liveConn?.takeIf { !it.stopped && it.isOpen }?.webSocket
         if (liveConn != null && liveWs != null) {
@@ -764,6 +1072,7 @@ class NostrRelayClient(
                 val res = withTimeoutOrNull(4500L) { deferred.await() }
                 liveConn.pendingOk.remove(eventId)
                 if (res != null && res.isSuccess) {
+                    recordRelaySuccess(normalized, System.currentTimeMillis() - startMs)
                     return@withContext res
                 }
                 if (res != null && res.isFailure && liveConn.isOpen) {
@@ -810,10 +1119,23 @@ class NostrRelayClient(
             }
         })
 
-        val res = withTimeoutOrNull(6500L) { done.await() }
+        val res = withTimeoutOrNull(6000L) { done.await() }
         if (res == null) {
             ws.cancel()
+            recordRelayFailure(normalized)
             return@withContext Result.failure(Exception("Relais $normalized n'a pas confirmé à temps"))
+        }
+        res.onSuccess {
+            recordRelaySuccess(normalized, System.currentTimeMillis() - startMs)
+        }.onFailure {
+            // Only mark transport/network failure if WebSocket failed (not protocol rejection)
+            val msg = it.message.orEmpty()
+            if (msg.contains("timeout", ignoreCase = true) ||
+                msg.contains("connect", ignoreCase = true) ||
+                msg.contains("reset", ignoreCase = true)
+            ) {
+                recordRelayFailure(normalized)
+            }
         }
         return@withContext res
     }
@@ -924,6 +1246,34 @@ class NostrRelayClient(
             npub = NostrCrypto.hexToNpub(pubHex),
             handle = normHandle,
             displayName = displayName,
+            createdAtSeconds = ev.optLong("created_at", 0L),
+            avatarBase64 = avatarB64
+        )
+    }
+
+    private fun parseAuthorProfileEvent(ev: JSONObject): NostrDirectoryProfile? {
+        val pubHex = ev.optString("pubkey").takeIf { it.length == 64 }?.lowercase() ?: return null
+        val content = ev.optString("content", "").trim()
+        if (content.isBlank()) return null
+        val json = runCatching { JSONObject(content) }.getOrNull() ?: return null
+        val rawHandle = json.optString("handle", "")
+            .ifBlank { json.optString("nexo_handle", "") }
+            .ifBlank { json.optString("username", "") }
+        val normHandle = HandleCodec.normalizeHandle(rawHandle)
+        val displayName = json.optString("display_name", "")
+            .ifBlank { json.optString("name", "") }
+            .ifBlank { if (normHandle.isNotBlank()) "@$normHandle" else "" }
+            .trim()
+        if (displayName.isBlank() && normHandle.isBlank()) return null
+        val avatarB64 = json.optString("avatar_b64", "")
+            .ifBlank { json.optString("picture", "") }
+            .takeIf { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }
+
+        return NostrDirectoryProfile(
+            pubHex = pubHex,
+            npub = NostrCrypto.hexToNpub(pubHex),
+            handle = normHandle,
+            displayName = displayName.ifBlank { "@$normHandle" },
             createdAtSeconds = ev.optLong("created_at", 0L),
             avatarBase64 = avatarB64
         )

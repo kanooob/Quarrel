@@ -40,6 +40,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -81,6 +83,7 @@ class NexoRepository(
         context.getSharedPreferences("quarrel_pending_post_edits", Context.MODE_PRIVATE)
     }
     private val pendingPostEditsLock = Any()
+    private val serverSeedMutex = Mutex()
 
     private val mediaDir: File by lazy {
         File(context.filesDir, "media").apply { mkdirs() }
@@ -106,6 +109,9 @@ class NexoRepository(
 
     private val _authorCommentCountEvents = MutableSharedFlow<Pair<String, Int>>(extraBufferCapacity = 32)
     val authorCommentCountEvents: SharedFlow<Pair<String, Int>> = _authorCommentCountEvents.asSharedFlow()
+
+    private val _autoReadReceiptEvents = MutableSharedFlow<Pair<PeerEntity, Long>>(extraBufferCapacity = 32)
+    val autoReadReceiptEvents: SharedFlow<Pair<PeerEntity, Long>> = _autoReadReceiptEvents.asSharedFlow()
 
     fun observeApprovedFriendsFeed(myPeerId: String, myNostrPubHex: String): Flow<List<FeedPostEntity>> =
         activeDbFlow.flatMapLatest { it.feedPostDao().observeApprovedFriendsFeed(myPeerId, myNostrPubHex) }
@@ -382,17 +388,20 @@ class NexoRepository(
             if (existingByHex.isBlocked && !isApproved) {
                 return existingByHex
             }
-            val cleanIncoming = displayName?.trim()?.take(28)?.takeIf { it.isNotBlank() }
-            val nextDisplayName = when {
-                isCustomNickname && cleanIncoming != null -> cleanIncoming
-                existingByHex.hasCustomNickname -> existingByHex.displayName
-                cleanIncoming != null -> cleanIncoming
-                else -> existingByHex.displayName
+            val cleanIncoming = displayName?.trim()?.take(28)?.takeIf {
+                it.isNotBlank() && !it.startsWith("npub1", ignoreCase = true)
             }
             val nextHandle = when {
                 normHandle.isNotBlank() -> normHandle
                 allowClearHandle && handle != null -> ""
                 else -> existingByHex.handle
+            }
+            val nextDisplayName = when {
+                isCustomNickname && cleanIncoming != null -> cleanIncoming
+                existingByHex.hasCustomNickname -> existingByHex.displayName
+                cleanIncoming != null -> cleanIncoming
+                existingByHex.displayName.startsWith("npub1", ignoreCase = true) && nextHandle.isNotBlank() -> "@$nextHandle"
+                else -> existingByHex.displayName
             }
             val nextAvatar = savedAvatarPath ?: existingByHex.avatarPath
             val updated = existingByHex.copy(
@@ -411,8 +420,12 @@ class NexoRepository(
 
         val peerId = "nostr_${normalizedHex.take(16)}"
         val npubShort = NostrCrypto.hexToNpub(normalizedHex).take(14) + "…"
-        val cleanIncoming = displayName?.trim()?.take(28)?.takeIf { it.isNotBlank() }
-        val finalName = cleanIncoming ?: npubShort
+        val cleanIncoming = displayName?.trim()?.take(28)?.takeIf {
+            it.isNotBlank() && !it.startsWith("npub1", ignoreCase = true)
+        }
+        val finalName = cleanIncoming
+            ?: normHandle.takeIf { it.isNotBlank() }?.let { "@$it" }
+            ?: npubShort
         val created = PeerEntity(
             peerId = peerId,
             displayName = finalName,
@@ -431,7 +444,8 @@ class NexoRepository(
         peerDao.upsertPeer(created)
         val me = getOrCreateIdentity()
         if (!isApproved && me.notificationsEnabled && me.notifyFriendRequests) {
-            NexoNotificationHelper.notifyFriendAccessRequest(context, peerId, finalName)
+            val notifName = finalName.takeIf { !it.startsWith("npub1", ignoreCase = true) } ?: "Nouvel ami"
+            NexoNotificationHelper.notifyFriendAccessRequest(context, peerId, notifName)
         }
         return created
     }
@@ -720,6 +734,7 @@ class NexoRepository(
 
     suspend fun clearUnread(peerId: String): Long? {
         peerDao.clearUnread(peerId)
+        NexoNotificationHelper.cancelMessageNotification(context, peerId)
         val updatedCount = chatDao.markIncomingMessagesRead(peerId)
         return if (updatedCount > 0) chatDao.getLatestIncomingTimestamp(peerId) else null
     }
@@ -1064,10 +1079,21 @@ class NexoRepository(
         if (peer == null || !peer.isApproved || peer.isBlocked) {
             return false
         }
+        val me = getOrCreateIdentity()
+        if (!peer.isGroup && me.nostrPublicKeyHex.isNotBlank() && senderPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)) {
+            return false
+        }
         val senderPeer = peerDao.getPeerByNostrPubHex(senderPubHex.lowercase())
         if (senderPeer?.isBlocked == true) {
             return false
         }
+        if (chatDao.getMessageById(eventId) != null) {
+            return false
+        }
+        val isChatCurrentlyOpen = activeChatPeerId == peer.peerId
+        val latestReadTs = chatDao.getLatestReadIncomingTimestamp(peer.peerId) ?: 0L
+        val isAlreadySeen = isChatCurrentlyOpen || (latestReadTs > 0L && timestampMillis <= latestReadTs)
+
         val finalSenderName = senderNameOverride?.takeIf { it.isNotBlank() }
             ?: senderPeer?.displayName
             ?: peer.displayName
@@ -1082,7 +1108,7 @@ class NexoRepository(
                 imagePath = savedPath,
                 timestamp = timestampMillis,
                 isFromMe = false,
-                deliveryStatus = DeliveryStatus.DELIVERED,
+                deliveryStatus = if (isAlreadySeen) DeliveryStatus.READ else DeliveryStatus.DELIVERED,
                 isEncrypted = true,
                 replyToId = replyToId,
                 replyPreview = replyPreview,
@@ -1090,7 +1116,6 @@ class NexoRepository(
             )
         )
         if (insertedRowId != -1L) {
-            peerDao.incrementUnread(peer.peerId)
             updateStreakForActivity(
                 peerId = peer.peerId,
                 isFromMe = false,
@@ -1102,17 +1127,25 @@ class NexoRepository(
             } else {
                 identityStore.recordScoreEvent(messagesReceivedDelta = 1)
             }
-            val me = getOrCreateIdentity()
-            val notifAllowed = me.notificationsEnabled &&
-                (if (peer.isGroup) me.notifyGroupChats else me.notifyDirectChats)
-            if (notifAllowed && activeChatPeerId != peer.peerId) {
-                NexoNotificationHelper.notifyNewMessage(
-                    context = context,
-                    peerId = peer.peerId,
-                    senderName = if (peer.isGroup) "${peer.displayName} • $finalSenderName" else peer.displayName,
-                    preview = text,
-                    hasPhoto = imageBytes != null
-                )
+            if (!isAlreadySeen) {
+                peerDao.incrementUnread(peer.peerId)
+                val notifAllowed = me.notificationsEnabled &&
+                    (if (peer.isGroup) me.notifyGroupChats else me.notifyDirectChats)
+                if (notifAllowed) {
+                    NexoNotificationHelper.notifyNewMessage(
+                        context = context,
+                        peerId = peer.peerId,
+                        senderName = if (peer.isGroup) "${peer.displayName} • $finalSenderName" else peer.displayName,
+                        preview = text,
+                        hasPhoto = imageBytes != null
+                    )
+                }
+            } else if (isChatCurrentlyOpen) {
+                peerDao.clearUnread(peer.peerId)
+                NexoNotificationHelper.cancelMessageNotification(context, peer.peerId)
+                if (!peer.isGroup) {
+                    _autoReadReceiptEvents.tryEmit(peer to timestampMillis)
+                }
             }
             return true
         }
@@ -1260,7 +1293,8 @@ class NexoRepository(
             } else {
                 identityStore.recordScoreEvent(messagesReceivedDelta = 1)
             }
-            if (me.notificationsEnabled && me.notifyFriendPhotos) {
+            val isPostAlreadySeen = me.lastSeenFeedTimestamp > 0L && timestampMillis <= me.lastSeenFeedTimestamp
+            if (me.notificationsEnabled && me.notifyFriendPhotos && !isPostAlreadySeen) {
                 NexoNotificationHelper.notifyNewFriendPhoto(
                     context = context,
                     postId = postId,
@@ -1641,8 +1675,16 @@ class NexoRepository(
                     }
 
                     val msgId = json.getString("id")
+                    if (chatDao.getMessageById(msgId) != null) {
+                        return true
+                    }
                     val text = json.optString("text", "")
                     val timestamp = json.optLong("timestamp", System.currentTimeMillis())
+                    val isChatCurrentlyOpen = activeChatPeerId == senderId
+                    val latestReadTs = chatDao.getLatestReadIncomingTimestamp(senderId) ?: 0L
+                    val isAlreadySeen = !markUnread ||
+                        isChatCurrentlyOpen ||
+                        (latestReadTs > 0L && timestamp <= latestReadTs)
                     val imgBase64 = json.optString("imageBase64", "")
                     val replyToId = json.optString("replyToId", "").ifBlank { null }
                     val replyPreview = json.optString("replyPreview", "").ifBlank { null }
@@ -1664,7 +1706,7 @@ class NexoRepository(
                             imagePath = savedPath,
                             timestamp = timestamp,
                             isFromMe = false,
-                            deliveryStatus = DeliveryStatus.DELIVERED,
+                            deliveryStatus = if (isAlreadySeen) DeliveryStatus.READ else DeliveryStatus.DELIVERED,
                             isEncrypted = true,
                             replyToId = replyToId,
                             replyPreview = replyPreview,
@@ -1683,9 +1725,9 @@ class NexoRepository(
                         } else {
                             identityStore.recordScoreEvent(messagesReceivedDelta = 1)
                         }
-                        if (markUnread) {
+                        if (!isAlreadySeen) {
                             peerDao.incrementUnread(senderId)
-                            if (me.notificationsEnabled && me.notifyDirectChats && activeChatPeerId != senderId) {
+                            if (me.notificationsEnabled && me.notifyDirectChats) {
                                 NexoNotificationHelper.notifyNewMessage(
                                     context = context,
                                     peerId = senderId,
@@ -1694,6 +1736,12 @@ class NexoRepository(
                                     hasPhoto = savedPath != null
                                 )
                             }
+                        } else if (isChatCurrentlyOpen) {
+                            peerDao.clearUnread(senderId)
+                            NexoNotificationHelper.cancelMessageNotification(context, senderId)
+                            if (!peer.isGroup) {
+                                _autoReadReceiptEvents.tryEmit(peer to timestamp)
+                            }
                         }
                     }
                     true
@@ -1701,6 +1749,9 @@ class NexoRepository(
 
                 PacketKind.POST -> {
                     val postId = json.getString("id")
+                    if (feedDao.getPostById(postId) != null) {
+                        return true
+                    }
                     val authorName = json.optString("authorName", peer.displayName)
                     val caption = json.optString("caption", "")
                     val filterName = json.optString("filterName", "").ifBlank { null }
@@ -1792,7 +1843,8 @@ class NexoRepository(
                         } else {
                             identityStore.recordScoreEvent(messagesReceivedDelta = 1)
                         }
-                        if (me.notificationsEnabled && me.notifyFriendPhotos) {
+                        val isPostAlreadySeen = me.lastSeenFeedTimestamp > 0L && timestamp <= me.lastSeenFeedTimestamp
+                        if (me.notificationsEnabled && me.notifyFriendPhotos && !isPostAlreadySeen) {
                             NexoNotificationHelper.notifyNewFriendPhoto(
                                 context = context,
                                 postId = postId,
@@ -2165,91 +2217,88 @@ class NexoRepository(
         serverDao.updateServerAuth(id, token, handle, clientId, clientSecret)
     }
 
-    suspend fun ensureDefaultFreeEncryptedServersSeeded() {
-        val now = System.currentTimeMillis()
-        if (!identityStore.hasSeededDefaultServers()) {
-            val existing = serverDao.getAllServersOnce()
-            if (existing.isEmpty()) {
-                val defaults = listOf(
-                    ServerEntity(
-                        id = "default_nos_lol",
-                        type = ServerType.NOSTR,
-                        url = "wss://nos.lol",
-                        name = "nos.lol",
-                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
-                        enabled = true,
-                        status = ServerStatus.IDLE,
-                        addedAt = now
-                    ),
-                    ServerEntity(
-                        id = "default_damus_io",
-                        type = ServerType.NOSTR,
-                        url = "wss://relay.damus.io",
-                        name = "relay.damus.io",
-                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
-                        enabled = true,
-                        status = ServerStatus.IDLE,
-                        addedAt = now + 1
-                    ),
-                    ServerEntity(
-                        id = "default_primal_net",
-                        type = ServerType.NOSTR,
-                        url = "wss://relay.primal.net",
-                        name = "Primal Public Relay",
-                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
-                        enabled = true,
-                        status = ServerStatus.IDLE,
-                        addedAt = now + 2
-                    )
-                )
-                defaults.forEach { serverDao.upsertServer(it) }
-            }
-            identityStore.markDefaultServersSeeded()
-            return
+    private fun normalizeRelayUrlKey(url: String): String =
+        url.trim().trimEnd('/').lowercase()
+
+    suspend fun ensureDefaultFreeEncryptedServersSeeded() = serverSeedMutex.withLock {
+        val dbName = identityStore.currentDbName
+        val needsInitialSeed = !identityStore.hasSeededDefaultServers()
+        val needsPrimalClean = !identityStore.hasMigratedPrimalCleanServers()
+        val needsThreeRelaysV2 = !identityStore.hasMigratedThreeDefaultRelaysV2(dbName)
+        if (!needsInitialSeed && !needsPrimalClean && !needsThreeRelaysV2) {
+            return@withLock
         }
 
-        if (!identityStore.hasMigratedPrimalCleanServers()) {
-            val existing = serverDao.getAllServersOnce()
-            for (srv in existing) {
-                val cleanedName = srv.name
-                    .replace(" (Gratuit • E2EE)", "", ignoreCase = true)
-                    .replace("(Gratuit • E2EE)", "", ignoreCase = true)
-                    .trim()
-                    .let { base ->
-                        if (srv.url.equals("wss://relay.primal.net", ignoreCase = true) &&
-                            base.equals("relay.primal.net", ignoreCase = true)
-                        ) {
-                            "Primal Public Relay"
-                        } else {
-                            base
-                        }
+        val now = System.currentTimeMillis()
+        val existing = serverDao.getAllServersOnce()
+
+        for (srv in existing) {
+            val cleanedName = srv.name
+                .replace(" (Gratuit • E2EE)", "", ignoreCase = true)
+                .replace("(Gratuit • E2EE)", "", ignoreCase = true)
+                .trim()
+                .let { base ->
+                    if (normalizeRelayUrlKey(srv.url) == "wss://relay.primal.net" &&
+                        base.equals("relay.primal.net", ignoreCase = true)
+                    ) {
+                        "Primal Public Relay"
+                    } else {
+                        base
                     }
-                val cleanedDesc = if (srv.description.contains("gratuit", ignoreCase = true)) {
-                    "Serveur relais Nostr pour synchroniser tes messages et photos."
-                } else {
-                    srv.description
                 }
-                if (cleanedName != srv.name || cleanedDesc != srv.description) {
-                    serverDao.upsertServer(srv.copy(name = cleanedName, description = cleanedDesc))
-                }
+            val cleanedDesc = if (srv.description.contains("gratuit", ignoreCase = true)) {
+                "Serveur relais Nostr pour synchroniser tes messages et photos."
+            } else {
+                srv.description
             }
-            val hasPrimal = existing.any { it.url.equals("wss://relay.primal.net", ignoreCase = true) }
-            if (!hasPrimal) {
-                serverDao.upsertServer(
-                    ServerEntity(
-                        id = "default_primal_net",
-                        type = ServerType.NOSTR,
-                        url = "wss://relay.primal.net",
-                        name = "Primal Public Relay",
-                        description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
-                        enabled = true,
-                        status = ServerStatus.IDLE,
-                        addedAt = now
-                    )
-                )
+            if (cleanedName != srv.name || cleanedDesc != srv.description) {
+                serverDao.upsertServer(srv.copy(name = cleanedName, description = cleanedDesc))
             }
-            identityStore.markPrimalCleanServersMigrated()
         }
+
+        val existingUrls = existing.map { normalizeRelayUrlKey(it.url) }.toMutableSet()
+        val defaults = listOf(
+            ServerEntity(
+                id = "default_nos_lol",
+                type = ServerType.NOSTR,
+                url = "wss://nos.lol",
+                name = "nos.lol",
+                description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                enabled = true,
+                status = ServerStatus.IDLE,
+                addedAt = now
+            ),
+            ServerEntity(
+                id = "default_damus_io",
+                type = ServerType.NOSTR,
+                url = "wss://relay.damus.io",
+                name = "relay.damus.io",
+                description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                enabled = true,
+                status = ServerStatus.IDLE,
+                addedAt = now + 1
+            ),
+            ServerEntity(
+                id = "default_primal_net",
+                type = ServerType.NOSTR,
+                url = "wss://relay.primal.net",
+                name = "Primal Public Relay",
+                description = "Serveur relais Nostr pour synchroniser tes messages et photos.",
+                enabled = true,
+                status = ServerStatus.IDLE,
+                addedAt = now + 2
+            )
+        )
+        for (def in defaults) {
+            val key = normalizeRelayUrlKey(def.url)
+            if (key !in existingUrls) {
+                serverDao.upsertServer(def)
+                existingUrls.add(key)
+            }
+        }
+
+        identityStore.markDefaultServersSeeded()
+        identityStore.markThreeDefaultRelaysV2Migrated(dbName)
     }
 
     suspend fun deleteServer(server: ServerEntity) {

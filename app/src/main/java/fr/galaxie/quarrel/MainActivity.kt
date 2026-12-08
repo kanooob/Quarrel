@@ -755,10 +755,6 @@ fun NexoAppRoot(
                                 },
                                 onUpdateHandle = { raw, cb -> viewModel.updateHandle(raw, cb) },
                                 onSaveProfilePhoto = { viewModel.saveMyProfilePhoto(it) },
-                                onSetActivityStatus = { type, detail -> viewModel.setActivityStatus(type, detail) },
-                                onSetRichActivityStatus = { type, appName, details, state, withTimer ->
-                                    viewModel.setRichActivityStatus(type, appName, details, state, withTimer)
-                                },
                                 onToggleAutoDetectAudio = { viewModel.setAutoDetectAudioActivity(it) },
                                 onConnectDiscordByUserId = { viewModel.connectDiscordByUserId(it) },
                                 onRefreshDiscordAndAudio = { viewModel.refreshDiscordAndAudioActivity(showNotice = true) },
@@ -901,6 +897,7 @@ fun NexoAppRoot(
                                     },
                                     onBlockPeer = { targetId -> viewModel.blockPeer(targetId) },
                                     onUnblockPeer = { targetId -> viewModel.unblockPeer(targetId) },
+                                    onRemovePeer = { targetId -> viewModel.removePeer(targetId) },
                                     onToggleAllowGroupAutoAdd = { allow ->
                                         viewModel.setPeerAllowGroupAutoAdd(peerId, allow)
                                     },

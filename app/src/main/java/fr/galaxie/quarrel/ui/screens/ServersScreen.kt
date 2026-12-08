@@ -159,17 +159,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
 
-private val SETTINGS_ACTIVITY_TYPES = listOf(
-    ActivityType.NONE,
-    ActivityType.GAMING,
-    ActivityType.MUSIC,
-    ActivityType.VIDEO,
-    ActivityType.STREAMING,
-    ActivityType.COMPETING,
-    ActivityType.CHILL,
-    ActivityType.WORK
-)
-
 private enum class SettingsSubMenu(val title: String) {
     HUB("Paramètres"),
     IDENTITE("Identité & Pseudo"),
@@ -237,8 +226,6 @@ fun ServersScreen(
     onTogglePeerAllowPhotos: (peerId: String, allowPhotos: Boolean) -> Unit,
     onUnblockPeer: (peerId: String) -> Unit,
     onRemovePeer: (peerId: String) -> Unit,
-    onSetActivityStatus: (type: String, detail: String) -> Unit = { _, _ -> },
-    onSetRichActivityStatus: (type: String, appName: String, details: String, state: String, withTimer: Boolean) -> Unit = { _, _, _, _, _ -> },
     onToggleAutoDetectAudio: (Boolean) -> Unit = {},
     onConnectDiscordByUserId: (String) -> Unit = {},
     onRefreshDiscordAndAudio: () -> Unit = {},
@@ -290,22 +277,6 @@ fun ServersScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    var selectedActivityType by remember(identity?.activityType) {
-        mutableStateOf(identity?.activityType ?: ActivityType.NONE)
-    }
-    var activityAppEdit by remember(identity?.activityDetail) {
-        mutableStateOf(identity?.activityParts?.appName ?: "")
-    }
-    var activityDetailEdit by remember(identity?.activityDetail) {
-        mutableStateOf(identity?.activityParts?.details ?: "")
-    }
-    var activityStateEdit by remember(identity?.activityDetail) {
-        mutableStateOf(identity?.activityParts?.state ?: "")
-    }
-    var activityWithTimer by remember(identity?.activityDetail) {
-        mutableStateOf((identity?.activityParts?.startedAt ?: 0L) > 0L || identity?.activityType == ActivityType.NONE)
     }
 
     val biometricAvailable = remember { BiometricLockHelper.isBiometricAvailable(context) }
@@ -908,168 +879,6 @@ fun ServersScreen(
                                         )
                                     }
 
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        SETTINGS_ACTIVITY_TYPES.forEach { type ->
-                                            val selected = selectedActivityType == type
-                                            val accent = if (type == ActivityType.NONE) {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            } else {
-                                                activityAccentColor(type)
-                                            }
-                                            FilterChip(
-                                                selected = selected,
-                                                onClick = {
-                                                    selectedActivityType = type
-                                                    if (type == ActivityType.NONE) {
-                                                        activityAppEdit = ""
-                                                        activityDetailEdit = ""
-                                                        activityStateEdit = ""
-                                                        onSetActivityStatus(ActivityType.NONE, "")
-                                                    }
-                                                },
-                                                leadingIcon = if (type != ActivityType.NONE) {
-                                                    {
-                                                        ActivityCustomIcon(
-                                                            activityType = type,
-                                                            size = 16.dp,
-                                                            tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                    }
-                                                } else null,
-                                                label = { Text(ActivityType.label(type)) },
-                                                colors = FilterChipDefaults.filterChipColors(
-                                                    selectedContainerColor = accent.copy(alpha = 0.2f),
-                                                    selectedLabelColor = accent
-                                                ),
-                                                modifier = Modifier.testTag("activity_chip_${type.ifBlank { "none" }}")
-                                            )
-                                        }
-                                    }
-
-                                    if (selectedActivityType != ActivityType.NONE) {
-                                        OutlinedTextField(
-                                            value = activityAppEdit,
-                                            onValueChange = { if (it.length <= 40) activityAppEdit = it },
-                                            label = { Text("Application / Jeu (ex : Spotify, Minecraft…)") },
-                                            singleLine = true,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("activity_app_input"),
-                                            shape = RoundedCornerShape(6.dp)
-                                        )
-
-                                        OutlinedTextField(
-                                            value = activityDetailEdit,
-                                            onValueChange = { if (it.length <= 64) activityDetailEdit = it },
-                                            label = { Text("Titre / Activité (détails)") },
-                                            singleLine = true,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("activity_detail_input"),
-                                            shape = RoundedCornerShape(6.dp)
-                                        )
-
-                                        OutlinedTextField(
-                                            value = activityStateEdit,
-                                            onValueChange = { if (it.length <= 56) activityStateEdit = it },
-                                            label = { Text("Artiste, mode ou état (optionnel)") },
-                                            singleLine = true,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("activity_state_input"),
-                                            shape = RoundedCornerShape(6.dp)
-                                        )
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "Chrono en direct (timestamps)",
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                                Text(
-                                                    text = "Affiche le temps écoulé comme Kizzy / Discord",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            Switch(
-                                                checked = activityWithTimer,
-                                                onCheckedChange = { activityWithTimer = it },
-                                                colors = SwitchDefaults.colors(
-                                                    checkedTrackColor = SnapBlue,
-                                                    checkedThumbColor = SnapYellowInk
-                                                )
-                                            )
-                                        }
-
-                                        val mediaPresets = when (selectedActivityType) {
-                                            ActivityType.MUSIC -> listOf("Spotify", "Apple Music", "Deezer", "YouTube Music")
-                                            ActivityType.VIDEO -> listOf("YouTube", "Netflix", "Twitch", "Crunchyroll")
-                                            ActivityType.GAMING -> listOf("Minecraft", "Valorant", "Fortnite", "GTA V")
-                                            ActivityType.STREAMING -> listOf("Twitch", "YouTube Live", "Kick")
-                                            ActivityType.COMPETING -> listOf("Tournoi", "Classé", "Clash")
-                                            else -> emptyList()
-                                        }
-                                        if (mediaPresets.isNotEmpty()) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                mediaPresets.forEach { preset ->
-                                                    FilterChip(
-                                                        selected = activityAppEdit.equals(preset, ignoreCase = true),
-                                                        onClick = {
-                                                            activityAppEdit = preset
-                                                            onSetRichActivityStatus(
-                                                                selectedActivityType,
-                                                                preset,
-                                                                activityDetailEdit,
-                                                                activityStateEdit,
-                                                                activityWithTimer
-                                                            )
-                                                        },
-                                                        label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        Button(
-                                            onClick = {
-                                                onSetRichActivityStatus(
-                                                    selectedActivityType,
-                                                    activityAppEdit,
-                                                    activityDetailEdit,
-                                                    activityStateEdit,
-                                                    activityWithTimer
-                                                )
-                                            },
-                                            shape = RoundedCornerShape(6.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = SnapYellow,
-                                                contentColor = SnapYellowInk
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .minimumInteractiveComponentSize()
-                                                .testTag("save_activity_button")
-                                        ) {
-                                            Text("Appliquer le statut d’activité", fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-
                                     Surface(
                                         shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
@@ -1292,7 +1101,7 @@ fun ServersScreen(
                                                                     discordSyncState.statusMessage ?: "Statut : $statusLabel • Synchro Lanyard active"
                                                                 }
                                                                 identity.discordUsername.isNotBlank() -> {
-                                                                    discordSyncState.statusMessage ?: "Pseudo enregistré • Ajoute ton ID Discord + rejoins Lanyard pour le statut en direct"
+                                                                    discordSyncState.statusMessage ?: "Pseudo enregistré • Appuie sur Synchroniser ou rejoins Lanyard"
                                                                 }
                                                                 else -> "Entre ton nom d’utilisateur ou ID Discord et rejoins Lanyard pour afficher ton activité en direct"
                                                             },
@@ -1302,7 +1111,7 @@ fun ServersScreen(
                                                     }
                                                 }
 
-                                                if (identity.discordUserId.isNotBlank()) {
+                                                if (hasDiscordLinked) {
                                                     IconButton(
                                                         onClick = onRefreshDiscordAndAudio,
                                                         modifier = Modifier.minimumInteractiveComponentSize()
@@ -1317,7 +1126,7 @@ fun ServersScreen(
                                             }
 
                                             if (hasDiscordLinked) {
-                                                if (identity.discordUserId.isBlank() || discordSyncState.needsLanyardJoin) {
+                                                if (discordSyncState.needsLanyardJoin) {
                                                     Surface(
                                                         shape = RoundedCornerShape(4.dp),
                                                         color = AmberPulse.copy(alpha = 0.14f),
@@ -1328,11 +1137,7 @@ fun ServersScreen(
                                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                                         ) {
                                                             Text(
-                                                                text = if (identity.discordUserId.isBlank()) {
-                                                                    "Pseudo @${identity.discordUsername} enregistré. Pour détecter ton statut Discord en direct via Lanyard, ajoute ton ID Discord (17-20 chiffres) et rejoins le serveur Lanyard."
-                                                                } else {
-                                                                    "Rejoins le serveur discord.gg/lanyard avec ce compte Discord pour activer la détection en direct, puis appuie sur Synchroniser."
-                                                                },
+                                                                text = "Rejoins le serveur discord.gg/lanyard avec ce compte Discord pour activer la détection en direct, puis appuie sur Synchroniser.",
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.onSurface
                                                             )
@@ -1358,26 +1163,14 @@ fun ServersScreen(
                                                                     Spacer(modifier = Modifier.width(5.dp))
                                                                     Text("Serveur Lanyard", color = Color.White, fontWeight = FontWeight.Bold)
                                                                 }
-                                                                if (identity.discordUserId.isBlank()) {
-                                                                    OutlinedButton(
-                                                                        onClick = { showDiscordDialog = true },
-                                                                        modifier = Modifier
-                                                                            .weight(1f)
-                                                                            .minimumInteractiveComponentSize(),
-                                                                        shape = RoundedCornerShape(6.dp)
-                                                                    ) {
-                                                                        Text("Ajouter ID")
-                                                                    }
-                                                                } else {
-                                                                    OutlinedButton(
-                                                                        onClick = onRefreshDiscordAndAudio,
-                                                                        modifier = Modifier
-                                                                            .weight(1f)
-                                                                            .minimumInteractiveComponentSize(),
-                                                                        shape = RoundedCornerShape(6.dp)
-                                                                    ) {
-                                                                        Text("Synchroniser")
-                                                                    }
+                                                                OutlinedButton(
+                                                                    onClick = onRefreshDiscordAndAudio,
+                                                                    modifier = Modifier
+                                                                        .weight(1f)
+                                                                        .minimumInteractiveComponentSize(),
+                                                                    shape = RoundedCornerShape(6.dp)
+                                                                ) {
+                                                                    Text("Synchroniser")
                                                                 }
                                                             }
                                                         }
@@ -2955,7 +2748,7 @@ fun ServersScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Entre ton nom d'utilisateur Discord (ex : @pseudo) ou ton ID Discord (17-20 chiffres).\n\nPour afficher ton jeu, musique et statut Discord en direct, entre ton ID Discord et rejoins le serveur Lanyard.",
+                        text = "Entre ton nom d'utilisateur Discord (ex : @pseudo) ou ton ID Discord.\n\nRejoins le serveur Lanyard (discord.gg/lanyard) pour afficher ton jeu, musique et statut Discord en direct.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

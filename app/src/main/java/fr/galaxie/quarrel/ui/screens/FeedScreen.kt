@@ -232,7 +232,6 @@ fun FeedScreen(
 
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var selectedFilter by remember { mutableStateOf(FeedFilter.ALL) }
     var selectedFriendId by remember { mutableStateOf<String?>(null) }
     var pendingCallFriend by remember { mutableStateOf<PeerEntity?>(null) }
 
@@ -257,10 +256,9 @@ fun FeedScreen(
     val selectedFriend = remember(storyFriends, selectedFriendId) {
         storyFriends.find { it.peerId == selectedFriendId }
     }
-    val isFilteredView = selectedFilter != FeedFilter.ALL || searchQuery.isNotBlank() || selectedFriend != null
+    val isFilteredView = searchQuery.isNotBlank() || selectedFriend != null
     val filteredPosts = remember(
         posts,
-        selectedFilter,
         searchQuery,
         selectedFriend,
         identity?.peerId,
@@ -269,7 +267,7 @@ fun FeedScreen(
     ) {
         filterFeedPosts(
             posts = posts,
-            filter = selectedFilter,
+            filter = FeedFilter.ALL,
             searchQuery = searchQuery,
             selectedFriend = selectedFriend,
             myPeerId = identity?.peerId,
@@ -288,14 +286,12 @@ fun FeedScreen(
         showSearchBar,
         storyFriends.isNotEmpty(),
         showStorySkeleton,
-        selectedFriend != null,
-        posts.isNotEmpty()
+        selectedFriend != null
     ) {
         1 +
             (if (showSearchBar) 1 else 0) +
             (if (storyFriends.isNotEmpty() || showStorySkeleton) 1 else 0) +
-            (if (selectedFriend != null) 1 else 0) +
-            (if (posts.isNotEmpty()) 1 else 0)
+            (if (selectedFriend != null) 1 else 0)
     }
     val listState = rememberLazyListState()
     var didInitialAnchor by remember(identity?.peerId, initialWatermark) {
@@ -634,41 +630,6 @@ fun FeedScreen(
                 }
             }
 
-            if (posts.isNotEmpty()) {
-                item(key = "filter_chips_bar") {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(FeedFilter.entries, key = { it.name }) { filter ->
-                            val selected = selectedFilter == filter
-                            FilterChip(
-                                selected = selected,
-                                onClick = { selectedFilter = filter },
-                                shape = RoundedCornerShape(4.dp),
-                                label = {
-                                    Text(
-                                        text = filter.label,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = SnapYellow.copy(alpha = 0.20f),
-                                    selectedLabelColor = SnapYellow
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    borderColor = MaterialTheme.colorScheme.outline,
-                                    selectedBorderColor = SnapYellow
-                                ),
-                                modifier = Modifier.testTag("feed_filter_chip_${filter.name.lowercase()}")
-                            )
-                        }
-                    }
-                }
-            }
-
             if (showFeedSkeleton) {
                 items(count = 3, key = { "feed_skeleton_$it" }) {
                     FeedPostSkeletonCard()
@@ -685,7 +646,6 @@ fun FeedScreen(
                     item(key = "empty_filtered_feed") {
                         EmptyFilterFeedCard(
                             onResetFilters = {
-                                selectedFilter = FeedFilter.ALL
                                 searchQuery = ""
                                 selectedFriendId = null
                             }

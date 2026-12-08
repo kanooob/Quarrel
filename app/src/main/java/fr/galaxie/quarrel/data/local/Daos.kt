@@ -201,6 +201,9 @@ interface ChatMessageDao {
     @Query("SELECT MAX(timestamp) FROM chat_messages WHERE peerId = :peerId AND isFromMe = 0 AND isDeleted = 0")
     suspend fun getLatestIncomingTimestamp(peerId: String): Long?
 
+    @Query("SELECT MAX(timestamp) FROM chat_messages WHERE peerId = :peerId AND isFromMe = 0 AND deliveryStatus = 'READ'")
+    suspend fun getLatestReadIncomingTimestamp(peerId: String): Long?
+
     @Query("UPDATE chat_messages SET text = :newText, isEdited = 1 WHERE id = :messageId")
     suspend fun editMessage(messageId: String, newText: String)
 

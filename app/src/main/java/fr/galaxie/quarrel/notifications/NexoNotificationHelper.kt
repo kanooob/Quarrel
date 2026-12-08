@@ -249,6 +249,13 @@ object NexoNotificationHelper {
         }
     }
 
+    fun cancelMessageNotification(context: Context, peerId: String) {
+        if (peerId.isBlank()) return
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(("msg_$peerId").hashCode())
+        }
+    }
+
     fun cancelCallNotification(context: Context, callId: String) {
         if (callId.isBlank()) return
         runCatching {

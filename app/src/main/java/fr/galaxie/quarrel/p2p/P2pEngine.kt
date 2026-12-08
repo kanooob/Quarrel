@@ -178,7 +178,9 @@ class P2pEngine(
                         addPendingPeerRequest(
                             PeerInvitePayload(
                                 peerId = senderId,
-                                displayName = senderName.ifBlank { "Pair $senderId" },
+                                displayName = senderName.ifBlank {
+                                    if (senderHandle.isNotBlank()) "@$senderHandle" else "Ami à proximité"
+                                },
                                 publicKeyBase64 = senderPub,
                                 host = remoteHost,
                                 port = senderPort,

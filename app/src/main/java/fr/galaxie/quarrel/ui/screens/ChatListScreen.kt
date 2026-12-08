@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -32,12 +33,12 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -71,7 +72,6 @@ import fr.galaxie.quarrel.data.local.DeliveryStatus
 import fr.galaxie.quarrel.data.local.PeerEntity
 import fr.galaxie.quarrel.data.local.ServerEntity
 import fr.galaxie.quarrel.data.repository.NexoRepository
-import fr.galaxie.quarrel.federation.DiscordClient
 import fr.galaxie.quarrel.p2p.P2pStatus
 import fr.galaxie.quarrel.ui.components.ActivityCustomIcon
 import fr.galaxie.quarrel.ui.components.DiscreetServerStatusBadge
@@ -161,14 +161,13 @@ fun ChatListScreen(
         ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 item(key = "chat_header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 2.dp),
+                            .padding(bottom = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -219,30 +218,6 @@ fun ChatListScreen(
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Medium,
                                             color = accent,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                } else if (identity != null && (identity.discordUserId.isNotBlank() || identity.discordUsername.isNotBlank())) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.SportsEsports,
-                                            contentDescription = null,
-                                            tint = Color(0xFF7983F5),
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                        Text(
-                                            text = if (identity.discordUserId.isNotBlank()) {
-                                                "Discord • ${DiscordClient.formatStatusLabel(identity.discordStatus)}"
-                                            } else {
-                                                "Discord • @${identity.discordUsername}"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = Color(0xFF7983F5),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -308,7 +283,7 @@ fun ChatListScreen(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 2.dp)
+                                .padding(bottom = 6.dp)
                                 .height(40.dp)
                         ) {
                             Row(
@@ -367,8 +342,14 @@ fun ChatListScreen(
                 }
 
                 if (showStartupSkeleton) {
-                    items(count = 6, key = { "chat_skeleton_$it" }) {
+                    items(count = 6, key = { "chat_skeleton_$it" }) { idx ->
                         ChatPeerSkeletonRow()
+                        if (idx < 5) {
+                            HorizontalDivider(
+                                thickness = 0.8.dp,
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            )
+                        }
                     }
                 } else if (peers.isEmpty()) {
                     item(key = "empty_chat") {
@@ -442,7 +423,7 @@ fun ChatListScreen(
                         )
                     }
                 } else {
-                    items(items = filteredPeers, key = { it.peerId }) { peer ->
+                    itemsIndexed(items = filteredPeers, key = { _, peer -> peer.peerId }) { index, peer ->
                         val latest = latestByPeer[peer.peerId]
                         ChatPeerRowCard(
                             peer = peer,
@@ -456,6 +437,12 @@ fun ChatListScreen(
                                 { onQuickCameraForPeer(peer) }
                             } else null
                         )
+                        if (index < filteredPeers.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.8.dp,
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            )
+                        }
                     }
                 }
             }
@@ -479,20 +466,16 @@ private fun ChatPeerRowCard(
     val activeStreak = effectiveStreakCount(peer, todayDay)
     val expiringStreak = isStreakExpiringSoon(peer, todayDay)
 
-    Surface(
-        shape = RoundedCornerShape(4.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
             .testTag("chat_peer_row_${peer.peerId}")
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 11.dp, vertical = 7.dp),
+                .padding(horizontal = 4.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -668,12 +651,7 @@ private fun ChatPeerRowCard(
                     IconButton(
                         onClick = onQuickCamera,
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(
-                                if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
-                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                            )
+                            .size(40.dp)
                             .minimumInteractiveComponentSize()
                             .testTag("chat_quick_camera_${peer.peerId}")
                     ) {
@@ -681,7 +659,7 @@ private fun ChatPeerRowCard(
                             imageVector = Icons.Filled.CameraAlt,
                             contentDescription = "Envoyer une photo",
                             tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
-                            modifier = Modifier.size(17.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -693,10 +671,7 @@ private fun ChatPeerRowCard(
 @Composable
 private fun ChatPeerSkeletonRow() {
     val blockColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-    Surface(
-        shape = RoundedCornerShape(4.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("chat_skeleton_row")
@@ -704,7 +679,7 @@ private fun ChatPeerSkeletonRow() {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 11.dp, vertical = 9.dp),
+                .padding(horizontal = 4.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {

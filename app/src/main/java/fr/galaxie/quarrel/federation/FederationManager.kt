@@ -23,7 +23,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -31,6 +33,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -56,9 +59,12 @@ class FederationManager(
 
     private val liveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ingestMutex = Mutex()
+    private val syncMutex = Mutex()
+    private val nostrSyncCursor = AtomicInteger(0)
     private val dedupLock = Any()
     private val seenOuterEventIds = LinkedHashMap<String, Boolean>(512, 0.75f, true)
     private val seenInnerActionKeys = LinkedHashMap<String, Boolean>(512, 0.75f, true)
+    @Volatile private var lastVaultCheckAtMs: Long = 0L
 
     @Volatile
     var onCallPacketReceived: ((senderPubHex: String, json: JSONObject) -> Unit)? = null
@@ -152,21 +158,26 @@ class FederationManager(
         }
 
         repository.ensureDefaultFreeEncryptedServersSeeded()
-        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        val relays = orderRelaysForWrite(
+            repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        )
         if (relays.isEmpty()) return@withContext Result.success(norm)
 
         var anyRelaySuccess = false
         val candidates = mutableListOf<NostrDirectoryProfile>()
-        coroutineScope {
-            relays.map { relay ->
-                async {
-                    nostrClient.findExactHandleProfiles(relay.url, norm)
-                }
-            }.awaitAll().forEach { res ->
-                res.onSuccess { list ->
-                    anyRelaySuccess = true
-                    candidates.addAll(list)
-                }
+        for (relay in relays) {
+            val res = nostrClient.findExactHandleProfiles(relay.url, norm)
+            res.onSuccess { list ->
+                anyRelaySuccess = true
+                candidates.addAll(list)
+            }
+            val earlyMatch = candidates
+                .filter { it.handle.equals(norm, ignoreCase = true) }
+                .minByOrNull { it.createdAtSeconds }
+            if (earlyMatch != null && !earlyMatch.pubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)) {
+                return@withContext Result.failure(
+                    IllegalStateException("Le nom d'utilisateur \"$norm\" est déjà utilisé par ${earlyMatch.displayName}.")
+                )
             }
         }
 
@@ -215,7 +226,9 @@ class FederationManager(
             return@withContext 0
         }
         repository.ensureDefaultFreeEncryptedServersSeeded()
-        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        val relays = orderRelaysForWrite(
+            repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        )
         if (relays.isEmpty()) return@withContext 0
 
         val rawJson = repository.buildEncryptedVaultPayloadJson()
@@ -237,13 +250,11 @@ class FederationManager(
         )
 
         var okCount = 0
-        coroutineScope {
-            relays.map { relay ->
-                async {
-                    if (nostrClient.publishEvent(relay.url, ev).isSuccess) 1 else 0
-                }
-            }.awaitAll().sum()
-        }.also { okCount = it }
+        for (relay in relays) {
+            if (nostrClient.publishEvent(relay.url, ev).isSuccess) {
+                okCount++
+            }
+        }
 
         if (okCount > 0) {
             repository.setLastVaultSyncAt(ev.createdAt)
@@ -256,24 +267,28 @@ class FederationManager(
         if (!me.isOnboarded || me.nostrPrivateKeyHex.isBlank() || me.nostrPublicKeyHex.isBlank()) {
             return@withContext false
         }
-        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        val relays = orderRelaysForWrite(
+            repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        )
         if (relays.isEmpty()) return@withContext false
 
-        val fetched = coroutineScope {
-            relays.map { relay ->
-                async { nostrClient.fetchPrivateVault(relay.url, me.nostrPublicKeyHex) }
-            }.awaitAll()
+        var best: Pair<Long, String>? = null
+        for (relay in relays) {
+            val candidate = nostrClient.fetchPrivateVault(relay.url, me.nostrPublicKeyHex).getOrNull()
+            if (candidate != null && (best == null || candidate.first > best.first)) {
+                best = candidate
+            }
         }
-        val best = fetched.mapNotNull { it.getOrNull() }.maxByOrNull { it.first } ?: return@withContext false
+        val winning = best ?: return@withContext false
         val localPeersEmpty = repository.getAllPeersIncludingGroupsOnce().isEmpty()
-        if (best.first <= me.lastVaultSyncAt && !localPeersEmpty) {
+        if (winning.first <= me.lastVaultSyncAt && !localPeersEmpty) {
             return@withContext false
         }
 
-        val decrypted = NostrCrypto.nip44Decrypt(me.nostrPrivateKeyHex, me.nostrPublicKeyHex, best.second)
+        val decrypted = NostrCrypto.nip44Decrypt(me.nostrPrivateKeyHex, me.nostrPublicKeyHex, winning.second)
             ?: return@withContext false
         val jsonStr = decompressVaultPayload(decrypted)
-        repository.applyEncryptedVaultPayloadJson(jsonStr, best.first)
+        repository.applyEncryptedVaultPayloadJson(jsonStr, winning.first)
     }
 
     private data class DecryptedIncoming(
@@ -396,18 +411,38 @@ class FederationManager(
         }
     }
 
+    private fun orderRelaysForWrite(relays: List<ServerEntity>): List<ServerEntity> {
+        if (relays.size <= 1) return relays
+        val byNormUrl = relays.associateBy { nostrClient.normalizeRelayUrl(it.url) }
+        val rankedUrls = nostrClient.rankRelaysByHealth(relays.map { it.url })
+        return rankedUrls.mapNotNull { byNormUrl[it] }
+    }
+
+    private fun pickRoundRobinSyncRelays(
+        relays: List<ServerEntity>,
+        forceAll: Boolean
+    ): List<ServerEntity> {
+        if (relays.size <= 1) return relays
+        if (forceAll) return orderRelaysForWrite(relays)
+        val stable = relays.sortedWith(compareBy<ServerEntity>({ it.addedAt }, { it.url.lowercase() }))
+        val byNormUrl = stable.associateBy { nostrClient.normalizeRelayUrl(it.url) }
+        val cursor = nostrSyncCursor.getAndIncrement()
+        val rotatedUrls = nostrClient.pickNextRoundRobinOrder(stable.map { it.url }, cursor)
+        return rotatedUrls.mapNotNull { byNormUrl[it] }
+    }
+
     private suspend fun publishEventToRelaysInParallel(
         relays: List<ServerEntity>,
         signedEvent: NostrSignedEvent
     ): Int {
         if (relays.isEmpty()) return 0
-        return coroutineScope {
-            relays.map { relay ->
-                async {
-                    if (nostrClient.publishEvent(relay.url, signedEvent).isSuccess) 1 else 0
-                }
-            }.awaitAll().sum()
+        var okCount = 0
+        for (relay in orderRelaysForWrite(relays)) {
+            if (nostrClient.publishEvent(relay.url, signedEvent).isSuccess) {
+                okCount++
+            }
         }
+        return okCount
     }
 
     private suspend fun publishPerRecipientInParallel(
@@ -423,19 +458,22 @@ class FederationManager(
             .mapNotNull { hex -> runCatching { buildEvent(hex) }.getOrNull() }
         if (events.isEmpty()) return 0
 
-        val relaySuccessCounts = coroutineScope {
-            relays.map { relay ->
-                async {
-                    val perEvent = coroutineScope {
-                        events.map { ev ->
-                            async { nostrClient.publishEvent(relay.url, ev).isSuccess }
-                        }.awaitAll()
+        // Publish relay-by-relay with bounded per-relay concurrency to avoid memory/socket spikes
+        var relaysReached = 0
+        val perRelayConcurrency = Semaphore(2)
+        for (relay in orderRelaysForWrite(relays)) {
+            val sentForRelay = coroutineScope {
+                events.map { ev ->
+                    async {
+                        perRelayConcurrency.withPermit {
+                            nostrClient.publishEvent(relay.url, ev).isSuccess
+                        }
                     }
-                    perEvent.count { it }
-                }
-            }.awaitAll()
+                }.awaitAll().count { it }
+            }
+            if (sentForRelay > 0) relaysReached++
         }
-        return relaySuccessCounts.count { it > 0 }
+        return relaysReached
     }
 
     suspend fun sendFastCallPayload(
@@ -445,7 +483,9 @@ class FederationManager(
     ) = withContext(Dispatchers.IO) {
         val cleanRecipient = recipientHex.trim().lowercase()
         if (cleanRecipient.length != 64) return@withContext
-        val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        val relays = orderRelaysForWrite(
+            repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        )
         if (relays.isEmpty()) return@withContext
         val me = repository.getOrCreateIdentity()
         if (me.nostrPrivateKeyHex.isBlank()) return@withContext
@@ -461,8 +501,14 @@ class FederationManager(
                 content = ephCipher,
                 tags = listOf(listOf("p", cleanRecipient))
             )
-            relays.forEach { relay ->
-                nostrClient.publishEphemeralFast(relay.url, ephEv)
+            var pushedFast = false
+            for (relay in relays) {
+                if (nostrClient.publishEphemeralFast(relay.url, ephEv)) {
+                    pushedFast = true
+                }
+            }
+            if (!pushedFast) {
+                nostrClient.publishEvent(relays.first().url, ephEv)
             }
         }
         if (alsoPersistGiftWrap) {
@@ -482,110 +528,166 @@ class FederationManager(
 
     /**
      * Syncs ONLY encrypted friend-only items from configured private servers.
+     * In routine mode, polls 1 Nostr relay per turn (round-robin with instant backup failover)
+     * and uses incremental since windows to keep RAM and network overhead low.
      */
-    suspend fun syncAllServers(): Int = withContext(Dispatchers.IO) {
-        repository.ensureDefaultFreeEncryptedServersSeeded()
-        val servers = repository.getEnabledServersOnce()
-        if (servers.isEmpty()) {
+    suspend fun syncAllServers(forceAllRelays: Boolean = false): Int = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            repository.ensureDefaultFreeEncryptedServersSeeded()
+            val servers = repository.getEnabledServersOnce()
+            if (servers.isEmpty()) {
+                _syncState.value = FederationSyncState(
+                    isSyncing = false,
+                    summaryMessage = "Ajoutez un serveur privé pour synchroniser vos amis",
+                    activeServerCount = 0
+                )
+                return@withLock 0
+            }
+
             _syncState.value = FederationSyncState(
-                isSyncing = false,
-                summaryMessage = "Ajoutez un serveur privé pour synchroniser vos amis",
-                activeServerCount = 0
+                isSyncing = true,
+                summaryMessage = "Synchronisation chiffrée (${servers.size} serveur(s))…",
+                activeServerCount = servers.size
             )
-            return@withContext 0
-        }
 
-        _syncState.value = FederationSyncState(
-            isSyncing = true,
-            summaryMessage = "Synchronisation chiffrée (${servers.size} serveur(s))…",
-            activeServerCount = servers.size
-        )
+            val nowMs = System.currentTimeMillis()
+            val meInitial = repository.getOrCreateIdentity()
+            if (forceAllRelays ||
+                lastVaultCheckAtMs == 0L ||
+                meInitial.lastVaultSyncAt == 0L ||
+                (nowMs - lastVaultCheckAtMs) >= 90_000L
+            ) {
+                syncCloudVault()
+                lastVaultCheckAtMs = nowMs
+            }
 
-        syncCloudVault()
+            val me = repository.getOrCreateIdentity()
+            if (me.isOnboarded && me.useHandle && me.publicDirectoryEnabled) {
+                publishMyHandleToServers(force = false)
+            }
+            startLiveListening()
 
-        val me = repository.getOrCreateIdentity()
-        if (me.isOnboarded && me.useHandle && me.publicDirectoryEnabled) {
-            publishMyHandleToServers(force = false)
-        }
-        startLiveListening()
+            var importedCount = 0
+            val nostrRelays = servers.filter { it.type == ServerType.NOSTR }
+            val mastodonServers = servers.filter { it.type == ServerType.MASTODON }
 
-        var importedCount = 0
-        var connectedCount = 0
+            val orderedNostr = pickRoundRobinSyncRelays(nostrRelays, forceAll = forceAllRelays)
+            for (server in orderedNostr) {
+                repository.updateServerStatus(server.id, ServerStatus.CONNECTING, null)
+                val useIncremental = !forceAllRelays && server.lastSyncAt > 0L
+                val sinceSec = if (useIncremental) {
+                    ((server.lastSyncAt / 1000L) - 180_000L).coerceAtLeast(0L)
+                } else {
+                    null
+                }
+                val res = nostrClient.fetchPrivateEnvelopes(
+                    relayUrl = server.url,
+                    myPubHex = me.nostrPublicKeyHex,
+                    sinceSeconds = sinceSec,
+                    giftWrapLimit = if (useIncremental) 250 else 500,
+                    dmLimit = if (useIncremental) 100 else 200
+                )
+                res.onSuccess { envelopes ->
+                    repository.updateServerStatus(server.id, ServerStatus.CONNECTED, null)
 
-        coroutineScope {
-            servers.map { server ->
-                async {
-                    repository.updateServerStatus(server.id, ServerStatus.CONNECTING, null)
-                    when (server.type) {
-                        ServerType.NOSTR -> {
-                            val res = nostrClient.fetchPrivateEnvelopes(server.url, me.nostrPublicKeyHex)
-                            res.onSuccess { envelopes ->
-                                connectedCount++
-                                repository.updateServerStatus(server.id, ServerStatus.CONNECTED, null)
+                    val myHexLower = me.nostrPublicKeyHex.lowercase()
+                    val decryptedList = envelopes.mapNotNull { env ->
+                        val outerKey = "$myHexLower:${env.eventId}"
+                        if (isOuterSeen(outerKey)) return@mapNotNull null
+                        val dec = decryptSingleEnvelope(
+                            myPrivHex = me.nostrPrivateKeyHex,
+                            myPubHex = me.nostrPublicKeyHex,
+                            serverUrl = server.url,
+                            env = env
+                        ) ?: return@mapNotNull null
+                        outerKey to dec
+                    }.sortedBy { it.second.createdAtMillis }
 
-                                val myHexLower = me.nostrPublicKeyHex.lowercase()
-                                val decryptedList = envelopes.mapNotNull { env ->
-                                    val outerKey = "$myHexLower:${env.eventId}"
-                                    if (isOuterSeen(outerKey)) return@mapNotNull null
-                                    val dec = decryptSingleEnvelope(
-                                        myPrivHex = me.nostrPrivateKeyHex,
-                                        myPubHex = me.nostrPublicKeyHex,
-                                        serverUrl = server.url,
-                                        env = env
-                                    ) ?: return@mapNotNull null
-                                    outerKey to dec
-                                }.sortedBy { it.second.createdAtMillis }
-
-                                ingestMutex.withLock {
-                                    for ((outerKey, item) in decryptedList) {
-                                        if (isOuterSeen(outerKey)) continue
-                                        val didProcessAndComplete = processDecryptedIncoming(
-                                            me = me,
-                                            item = item,
-                                            onImported = { importedCount++ }
-                                        )
-                                        if (didProcessAndComplete) {
-                                            markOuterSeen(outerKey)
-                                        }
-                                    }
-                                }
-                            }.onFailure { err ->
-                                repository.updateServerStatus(
-                                    server.id,
-                                    ServerStatus.ERROR,
-                                    err.localizedMessage ?: "Erreur serveur"
-                                )
-                            }
-                        }
-
-                        ServerType.MASTODON -> {
-                            val res = mastodonClient.fetchPrivateConversations(server)
-                            res.onSuccess { posts ->
-                                connectedCount++
-                                repository.updateServerStatus(server.id, ServerStatus.CONNECTED, null)
-                                repository.upsertFederatedPosts(posts)
-                                importedCount += posts.size
-                            }.onFailure { err ->
-                                repository.updateServerStatus(
-                                    server.id,
-                                    ServerStatus.ERROR,
-                                    err.localizedMessage ?: "Erreur HTTP"
-                                )
+                    ingestMutex.withLock {
+                        for ((outerKey, item) in decryptedList) {
+                            if (isOuterSeen(outerKey)) continue
+                            val didProcessAndComplete = processDecryptedIncoming(
+                                me = me,
+                                item = item,
+                                onImported = { importedCount++ }
+                            )
+                            if (didProcessAndComplete) {
+                                markOuterSeen(outerKey)
                             }
                         }
                     }
+                }.onFailure { err ->
+                    repository.updateServerStatus(
+                        server.id,
+                        ServerStatus.ERROR,
+                        err.localizedMessage ?: "Erreur serveur"
+                    )
+                    if (nostrClient.getActiveLiveRelayUrl() == nostrClient.normalizeRelayUrl(server.url)) {
+                        nostrClient.rotateLiveRelayIfUnhealthy()
+                    }
                 }
-            }.awaitAll()
+
+                // In round-robin mode, stop after the first healthy relay succeeds; on failure, automatically try next backup.
+                if (!forceAllRelays && res.isSuccess) {
+                    break
+                }
+            }
+
+            for (server in mastodonServers) {
+                repository.updateServerStatus(server.id, ServerStatus.CONNECTING, null)
+                val res = mastodonClient.fetchPrivateConversations(server)
+                res.onSuccess { posts ->
+                    repository.updateServerStatus(server.id, ServerStatus.CONNECTED, null)
+                    repository.upsertFederatedPosts(posts)
+                    importedCount += posts.size
+                }.onFailure { err ->
+                    repository.updateServerStatus(
+                        server.id,
+                        ServerStatus.ERROR,
+                        err.localizedMessage ?: "Erreur HTTP"
+                    )
+                }
+            }
+
+            repository.markStalePeersOffline(System.currentTimeMillis() - 180_000L)
+
+            // Backfill real pseudos for any unapproved pending contacts that only have an npub placeholder
+            val pendingWithoutPseudo = repository.getAllPeersIncludingGroupsOnce().filter { peer ->
+                !peer.isApproved &&
+                    !peer.isBlocked &&
+                    !peer.isGroup &&
+                    !peer.hasCustomNickname &&
+                    !peer.nostrPubHex.isNullOrBlank() &&
+                    peer.displayName.startsWith("npub1", ignoreCase = true)
+            }
+            for (pending in pendingWithoutPseudo) {
+                val hex = pending.nostrPubHex ?: continue
+                val resolved = resolveProfileByPubHex(hex)
+                if (resolved != null &&
+                    (resolved.displayName.isNotBlank() || resolved.handle.isNotBlank())
+                ) {
+                    val avBytes = resolved.avatarBase64?.let {
+                        runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull()
+                    }
+                    repository.addOrUpdateNostrContact(
+                        pubHex = hex,
+                        displayName = resolved.displayName.ifBlank { null },
+                        handle = resolved.handle.ifBlank { null },
+                        avatarBytes = avBytes,
+                        isApproved = false
+                    )
+                }
+            }
+
+            val refreshedServers = repository.getEnabledServersOnce()
+            val healthyCount = refreshedServers.count { it.status != ServerStatus.ERROR }
+            _syncState.value = FederationSyncState(
+                isSyncing = false,
+                summaryMessage = "$healthyCount/${refreshedServers.size} serveur(s) privé(s) actif(s)",
+                activeServerCount = healthyCount
+            )
+            importedCount
         }
-
-        repository.markStalePeersOffline(System.currentTimeMillis() - 180_000L)
-
-        _syncState.value = FederationSyncState(
-            isSyncing = false,
-            summaryMessage = "$connectedCount/${servers.size} serveur(s) privé(s) actif(s)",
-            activeServerCount = connectedCount
-        )
-        importedCount
     }
 
     /**
@@ -686,15 +788,39 @@ class FederationManager(
                     return false
                 }
                 if (!isMine && existingPeer == null) {
-                    val reqName = json.optString("name", "")
+                    var reqName = json.optString("name", "")
                         .ifBlank { json.optString("authorName", "") }
                         .ifBlank { json.optString("senderName", "") }
-                        .ifBlank { NostrCrypto.hexToNpub(item.senderPubHex).take(14) + "…" }
-                    val reqHandle = json.optString("handle", "")
+                        .trim()
+                    var reqHandle = json.optString("handle", "").trim()
+                    var reqAvatarBytes: ByteArray? = json.optString("avatar", "")
+                        .takeIf { it.isNotBlank() }
+                        ?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+
+                    if (reqName.isBlank() || reqName.startsWith("npub1", ignoreCase = true)) {
+                        val resolved = resolveProfileByPubHex(item.senderPubHex)
+                        if (resolved != null) {
+                            if (resolved.displayName.isNotBlank() &&
+                                !resolved.displayName.startsWith("npub1", ignoreCase = true)
+                            ) {
+                                reqName = resolved.displayName
+                            }
+                            if (reqHandle.isBlank() && resolved.handle.isNotBlank()) {
+                                reqHandle = resolved.handle
+                            }
+                            if (reqAvatarBytes == null && !resolved.avatarBase64.isNullOrBlank()) {
+                                reqAvatarBytes = runCatching {
+                                    Base64.decode(resolved.avatarBase64, Base64.DEFAULT)
+                                }.getOrNull()
+                            }
+                        }
+                    }
+
                     repository.addOrUpdateNostrContact(
                         pubHex = item.senderPubHex,
-                        displayName = reqName,
-                        handle = reqHandle,
+                        displayName = reqName.ifBlank { null },
+                        handle = reqHandle.ifBlank { null },
+                        avatarBytes = reqAvatarBytes,
                         isApproved = false
                     )
                     // Keep event uncached so once user approves peer, buffered posts/messages sync immediately
@@ -702,6 +828,24 @@ class FederationManager(
                 }
 
                 if (!isMine && existingPeer?.isApproved != true) {
+                    if (nxType == "hello" || nxType == "profile" || nxType == "presence") {
+                        val hName = json.optString("name", "").trim()
+                        val hHandle = json.optString("handle", "").trim()
+                        val avB64 = json.optString("avatar", "")
+                        val avBytes = if (avB64.isNotBlank()) {
+                            runCatching { Base64.decode(avB64, Base64.DEFAULT) }.getOrNull()
+                        } else null
+                        if (hName.isNotBlank() || hHandle.isNotBlank() || avBytes != null) {
+                            repository.addOrUpdateNostrContact(
+                                pubHex = item.senderPubHex,
+                                displayName = hName.ifBlank { null },
+                                handle = hHandle.ifBlank { null },
+                                avatarBytes = avBytes,
+                                isApproved = false
+                            )
+                            return true
+                        }
+                    }
                     return false
                 }
             }
@@ -1758,16 +1902,15 @@ class FederationManager(
             )
         } else null
 
-        val sentCount = coroutineScope {
-            relays.map { relay ->
-                async {
-                    val mainOk = nostrClient.publishEvent(relay.url, ev).isSuccess
-                    if (mainOk && selfCopy != null) {
-                        async { nostrClient.publishEvent(relay.url, selfCopy) }
-                    }
-                    if (mainOk) 1 else 0
+        var sentCount = 0
+        for (relay in orderRelaysForWrite(relays)) {
+            val mainOk = nostrClient.publishEvent(relay.url, ev).isSuccess
+            if (mainOk) {
+                sentCount++
+                if (selfCopy != null) {
+                    nostrClient.publishEvent(relay.url, selfCopy)
                 }
-            }.awaitAll().sum()
+            }
         }
 
         repository.saveOutgoingServerChat(
@@ -2014,6 +2157,10 @@ class FederationManager(
         if (me.isOnboarded) {
             val presenceJson = JSONObject().apply {
                 put("nx", "presence")
+                put("name", me.displayName)
+                if (me.useHandle && me.normalizedHandle.isNotBlank()) {
+                    put("handle", me.normalizedHandle)
+                }
                 put("online", true)
                 put("status", "online")
                 put("activityType", if (me.shareActivityStatus) me.activityType else "")
@@ -2074,14 +2221,11 @@ class FederationManager(
         )
 
         var okCount = 0
-        coroutineScope {
-            relays.map { relay ->
-                async {
-                    val r1 = nostrClient.publishEvent(relay.url, dirEvent)
-                    if (r1.isSuccess) 1 else 0
-                }
-            }.awaitAll().sum()
-        }.also { okCount = it }
+        for (relay in orderRelaysForWrite(relays)) {
+            if (nostrClient.publishEvent(relay.url, dirEvent).isSuccess) {
+                okCount++
+            }
+        }
 
         if (okCount > 0) {
             lastPublishedHandleKey = publishKey
@@ -2110,15 +2254,13 @@ class FederationManager(
             tags = listOf(listOf("a", "30078:${me.nostrPublicKeyHex}:nexo-profile"))
         )
 
-        coroutineScope {
-            relays.map { relay ->
-                async {
-                    val r1 = nostrClient.publishEvent(relay.url, blankProfileEvent)
-                    nostrClient.publishEvent(relay.url, deleteRefEvent)
-                    if (r1.isSuccess) 1 else 0
-                }
-            }.awaitAll().sum()
+        var okCount = 0
+        for (relay in orderRelaysForWrite(relays)) {
+            val r1 = nostrClient.publishEvent(relay.url, blankProfileEvent)
+            nostrClient.publishEvent(relay.url, deleteRefEvent)
+            if (r1.isSuccess) okCount++
         }
+        okCount
     }
 
     /**
@@ -2143,14 +2285,18 @@ class FederationManager(
                         return@withContext Result.success(emptyList())
                     }
                     val npub = NostrCrypto.hexToNpub(directHex)
+                    val resolved = resolveProfileByPubHex(directHex)
                     return@withContext Result.success(
                         listOf(
                             NostrDirectoryProfile(
                                 pubHex = directHex,
                                 npub = npub,
-                                handle = npub.take(12),
-                                displayName = npub.take(16) + "…",
-                                createdAtSeconds = System.currentTimeMillis() / 1000L
+                                handle = resolved?.handle?.ifBlank { npub.take(12) } ?: npub.take(12),
+                                displayName = resolved?.displayName?.ifBlank { npub.take(16) + "…" }
+                                    ?: (npub.take(16) + "…"),
+                                createdAtSeconds = resolved?.createdAtSeconds
+                                    ?: (System.currentTimeMillis() / 1000L),
+                                avatarBase64 = resolved?.avatarBase64
                             )
                         )
                     )
@@ -2158,7 +2304,9 @@ class FederationManager(
             }
 
             repository.ensureDefaultFreeEncryptedServersSeeded()
-            val relays = repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+            val relays = orderRelaysForWrite(
+                repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+            )
             if (relays.isEmpty()) {
                 return@withContext Result.failure(
                     IllegalStateException("Activez au moins un serveur dans Paramètres pour voir les profils.")
@@ -2169,25 +2317,20 @@ class FederationManager(
             val merged = linkedMapOf<String, NostrDirectoryProfile>()
             var anySuccess = false
 
-            coroutineScope {
-                relays.map { relay ->
-                    async {
-                        if (normQuery.isBlank()) {
-                            nostrClient.fetchDirectoryProfiles(relay.url)
-                        } else {
-                            nostrClient.searchProfilesByHandle(relay.url, normQuery)
-                        }
-                    }
-                }.awaitAll().forEach { res ->
-                    res.onSuccess { list ->
-                        anySuccess = true
-                        for (profile in list) {
-                            if (profile.pubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)) continue
-                            if (profile.pubHex.lowercase() in blockedHexes) continue
-                            val prev = merged[profile.pubHex]
-                            if (prev == null || profile.createdAtSeconds >= prev.createdAtSeconds) {
-                                merged[profile.pubHex] = profile
-                            }
+            for (relay in relays) {
+                val res = if (normQuery.isBlank()) {
+                    nostrClient.fetchDirectoryProfiles(relay.url)
+                } else {
+                    nostrClient.searchProfilesByHandle(relay.url, normQuery)
+                }
+                res.onSuccess { list ->
+                    anySuccess = true
+                    for (profile in list) {
+                        if (profile.pubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)) continue
+                        if (profile.pubHex.lowercase() in blockedHexes) continue
+                        val prev = merged[profile.pubHex]
+                        if (prev == null || profile.createdAtSeconds >= prev.createdAtSeconds) {
+                            merged[profile.pubHex] = profile
                         }
                     }
                 }
@@ -2213,6 +2356,21 @@ class FederationManager(
             )
             Result.success(sorted)
         }
+
+    private suspend fun resolveProfileByPubHex(pubHex: String): NostrDirectoryProfile? {
+        val relays = orderRelaysForWrite(
+            repository.getEnabledServersOnce().filter { it.type == ServerType.NOSTR }
+        )
+        if (relays.isEmpty()) return null
+        var best: NostrDirectoryProfile? = null
+        for (relay in relays.take(2)) {
+            val profile = nostrClient.fetchProfileByPubHex(relay.url, pubHex).getOrNull()
+            if (profile != null && (best == null || profile.createdAtSeconds >= best.createdAtSeconds)) {
+                best = profile
+            }
+        }
+        return best
+    }
 
     internal fun buildJsonWithBoundedImage(
         imageBytes: ByteArray?,

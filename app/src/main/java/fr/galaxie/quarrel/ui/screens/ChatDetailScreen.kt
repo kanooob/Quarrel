@@ -424,11 +424,6 @@ fun ChatDetailScreen(
                                 onClick = onOpenCameraForPeer,
                                 modifier = Modifier
                                     .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (showStreaks && expiringStreak) WarmCoral.copy(alpha = 0.2f)
-                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
-                                    )
                                     .minimumInteractiveComponentSize()
                                     .testTag("chat_header_camera_button")
                             ) {
@@ -436,7 +431,7 @@ fun ChatDetailScreen(
                                     imageVector = Icons.Filled.CameraAlt,
                                     contentDescription = "Envoyer une photo",
                                     tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(21.dp)
                                 )
                             }
                         }

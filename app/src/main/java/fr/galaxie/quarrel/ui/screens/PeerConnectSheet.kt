@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -395,6 +396,14 @@ private fun FriendRequestsTabContent(
             }
         } else {
             pendingServerPeers.forEach { peer ->
+                val displayLabel = peer.displayName
+                    .takeIf { it.isNotBlank() && !it.startsWith("npub1", ignoreCase = true) }
+                    ?: peer.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                    ?: "Nouvel ami"
+                val subtitleLabel = peer.handle?.takeIf { it.isNotBlank() }
+                    ?.let { "@$it • Demande via relais" }
+                    ?: "Demande d'ami via relais"
+
                 Surface(
                     shape = RoundedCornerShape(6.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -403,27 +412,26 @@ private fun FriendRequestsTabContent(
                         .fillMaxWidth()
                         .testTag("pending_server_request_${peer.peerId}")
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             PeerAvatar(
-                                name = peer.displayName,
+                                name = displayLabel,
                                 peerId = peer.peerId,
                                 avatarPath = peer.avatarPath,
-                                size = 40.dp
+                                size = 42.dp
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = peer.displayName,
+                                    text = displayLabel,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -431,8 +439,7 @@ private fun FriendRequestsTabContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = peer.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                                        ?: "Demande via relais",
+                                    text = subtitleLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -440,21 +447,32 @@ private fun FriendRequestsTabContent(
                                 )
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
                                 onClick = { pendingServerToReject = peer },
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, WarmCoral.copy(alpha = 0.7f)),
                                 modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .border(1.dp, WarmCoral.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
-                                    .minimumInteractiveComponentSize()
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
                                     .testTag("reject_server_request_${peer.peerId}")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
-                                    contentDescription = "Refuser ${peer.displayName}",
+                                    contentDescription = null,
                                     tint = WarmCoral,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Refuser",
+                                    color = WarmCoral,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Button(
@@ -465,7 +483,8 @@ private fun FriendRequestsTabContent(
                                     contentColor = Color.Black
                                 ),
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
                                     .testTag("accept_server_request_${peer.peerId}")
                             ) {
                                 Icon(
@@ -473,8 +492,13 @@ private fun FriendRequestsTabContent(
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Accepter", fontWeight = FontWeight.Bold)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Accepter",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -482,6 +506,10 @@ private fun FriendRequestsTabContent(
             }
 
             pendingP2pRequests.forEach { request ->
+                val requestLabel = request.displayName
+                    .takeIf { it.isNotBlank() && !it.startsWith("npub1", ignoreCase = true) }
+                    ?: "Ami à proximité"
+
                 Surface(
                     shape = RoundedCornerShape(6.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -490,26 +518,25 @@ private fun FriendRequestsTabContent(
                         .fillMaxWidth()
                         .testTag("pending_p2p_request_${request.peerId}")
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             PeerAvatar(
-                                name = request.displayName,
+                                name = requestLabel,
                                 peerId = request.peerId,
-                                size = 40.dp
+                                size = 42.dp
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = request.displayName,
+                                    text = requestLabel,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -525,21 +552,32 @@ private fun FriendRequestsTabContent(
                                 )
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
                                 onClick = { pendingP2pToReject = request },
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, WarmCoral.copy(alpha = 0.7f)),
                                 modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .border(1.dp, WarmCoral.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
-                                    .minimumInteractiveComponentSize()
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
                                     .testTag("reject_p2p_request_${request.peerId}")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
-                                    contentDescription = "Refuser ${request.displayName}",
+                                    contentDescription = null,
                                     tint = WarmCoral,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Refuser",
+                                    color = WarmCoral,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Button(
@@ -550,7 +588,8 @@ private fun FriendRequestsTabContent(
                                     contentColor = SnapYellowInk
                                 ),
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
                                     .testTag("accept_p2p_request_${request.peerId}")
                             ) {
                                 Icon(
@@ -558,8 +597,13 @@ private fun FriendRequestsTabContent(
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Accepter", fontWeight = FontWeight.Bold)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Accepter",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -569,11 +613,15 @@ private fun FriendRequestsTabContent(
     }
 
     pendingServerToReject?.let { peer ->
+        val rejectLabel = peer.displayName
+            .takeIf { it.isNotBlank() && !it.startsWith("npub1", ignoreCase = true) }
+            ?: peer.handle?.takeIf { it.isNotBlank() }?.let { "@$it" }
+            ?: "Cet utilisateur"
         AlertDialog(
             onDismissRequest = { pendingServerToReject = null },
             shape = RoundedCornerShape(6.dp),
             title = { Text("Refuser la demande ?") },
-            text = { Text("${peer.displayName} ne sera pas ajouté à tes amis.") },
+            text = { Text("$rejectLabel ne sera pas ajouté à tes amis.") },
             confirmButton = {
                 Button(
                     onClick = {

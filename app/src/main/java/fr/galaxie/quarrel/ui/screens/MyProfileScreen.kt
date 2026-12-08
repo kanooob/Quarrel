@@ -422,11 +422,11 @@ fun MyProfileScreen(
                                 identity.discordUserId.isNotBlank() ->
                                     "Discord relié (@${identity.discordUsername.ifBlank { identity.discordUserId }}) • ${DiscordClient.formatStatusLabel(identity.discordStatus)}. Gère la synchro dans Paramètres."
                                 identity.discordUsername.isNotBlank() ->
-                                    "Pseudo Discord @${identity.discordUsername} enregistré. Ajoute ton ID Discord et rejoins Lanyard dans Paramètres pour la synchro en direct."
+                                    "Pseudo Discord @${identity.discordUsername} enregistré. Rejoins Lanyard et synchronise dans Paramètres pour afficher ton activité en direct."
                                 identity.autoDetectAudioActivity ->
                                     "Détection automatique média & jeux activée."
                                 else ->
-                                    "Gère ton statut d’activité, la détection média et Discord dans Paramètres > Profil."
+                                    "Gère la détection média & jeux et ton compte Discord dans Paramètres > Profil."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

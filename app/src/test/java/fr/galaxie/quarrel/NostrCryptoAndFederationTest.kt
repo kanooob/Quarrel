@@ -522,6 +522,49 @@ class NostrCryptoAndFederationTest {
             ).map { it.id }
         )
     }
+
+    @Test
+    fun `relay health cooldown, latency ranking, and round robin rotation work cleanly`() {
+        val client = NostrRelayClient()
+        val relays = listOf("wss://nos.lol", "wss://relay.damus.io", "wss://relay.primal.net")
+
+        // Round-robin rotation cycles through all 3 relays in turn when healthy
+        assertEquals(
+            listOf("wss://nos.lol", "wss://relay.damus.io", "wss://relay.primal.net"),
+            client.pickNextRoundRobinOrder(relays, cursor = 0, nowMs = 1_000L)
+        )
+        assertEquals(
+            listOf("wss://relay.damus.io", "wss://relay.primal.net", "wss://nos.lol"),
+            client.pickNextRoundRobinOrder(relays, cursor = 1, nowMs = 1_000L)
+        )
+        assertEquals(
+            listOf("wss://relay.primal.net", "wss://nos.lol", "wss://relay.damus.io"),
+            client.pickNextRoundRobinOrder(relays, cursor = 2, nowMs = 1_000L)
+        )
+
+        // Failing a relay puts it in cooldown and moves healthy backups ahead of it
+        client.recordRelayFailure("wss://nos.lol/", nowMs = 10_000L)
+        assertFalse(client.isRelayHealthy("wss://nos.lol", nowMs = 15_000L))
+        assertTrue(client.isRelayHealthy("wss://relay.damus.io", nowMs = 15_000L))
+        assertEquals(
+            listOf("wss://relay.damus.io", "wss://relay.primal.net", "wss://nos.lol"),
+            client.pickNextRoundRobinOrder(relays, cursor = 0, nowMs = 15_000L)
+        )
+
+        // Fast healthy relay ranks first among healthy relays
+        client.recordRelaySuccess("wss://relay.primal.net", latencyMs = 80L, nowMs = 15_000L)
+        client.recordRelaySuccess("wss://relay.damus.io", latencyMs = 420L, nowMs = 15_000L)
+        assertEquals(
+            listOf("wss://relay.primal.net", "wss://relay.damus.io", "wss://nos.lol"),
+            client.rankRelaysByHealth(relays, nowMs = 15_000L)
+        )
+
+        // Recovery clears failure state and restores eligibility
+        client.recordRelaySuccess("wss://nos.lol", latencyMs = 50L, nowMs = 30_000L)
+        assertTrue(client.isRelayHealthy("wss://nos.lol", nowMs = 30_000L))
+        assertEquals(
+            listOf("wss://nos.lol", "wss://relay.primal.net", "wss://relay.damus.io"),
+            client.rankRelaysByHealth(relays, nowMs = 30_000L)
+        )
+    }
 }
-
-

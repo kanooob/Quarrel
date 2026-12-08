@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -147,6 +148,7 @@ fun PeerProfileScreen(
     onUpdatePeerNickname: (peerId: String, nickname: String) -> Unit = { _, _ -> },
     onBlockPeer: (String) -> Unit = {},
     onUnblockPeer: (String) -> Unit = {},
+    onRemovePeer: (String) -> Unit = {},
     onToggleAllowGroupAutoAdd: (Boolean) -> Unit = {},
     onUpdateGroup: (groupId: String, newName: String, members: List<PeerEntity>, newAvatar: Bitmap?) -> Unit = { _, _, _, _ -> },
     onLeaveGroup: () -> Unit = {},
@@ -175,6 +177,7 @@ fun PeerProfileScreen(
     var showLeaveGroupDialog by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showBlockConfirmDialog by remember { mutableStateOf(false) }
+    var showRemoveConfirmDialog by remember { mutableStateOf(false) }
 
     val mediaFiles = remember(messages) {
         messages
@@ -358,6 +361,26 @@ fun PeerProfileScreen(
                                         }
                                     },
                                     modifier = Modifier.testTag("peer_menu_block")
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Supprimer des amis",
+                                            color = WarmCoral
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.PersonRemove,
+                                            contentDescription = null,
+                                            tint = WarmCoral
+                                        )
+                                    },
+                                    onClick = {
+                                        showMenu = false
+                                        showRemoveConfirmDialog = true
+                                    },
+                                    modifier = Modifier.testTag("peer_menu_remove")
                                 )
                             }
                         }
@@ -1051,6 +1074,34 @@ fun PeerProfileScreen(
             },
             dismissButton = {
                 OutlinedButton(onClick = { showBlockConfirmDialog = false }) {
+                    Text("Annuler")
+                }
+            }
+        )
+    }
+
+    if (showRemoveConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showRemoveConfirmDialog = false },
+            title = { Text("Supprimer ${peer.displayName} ?") },
+            text = {
+                Text("Cet ami sera retiré de ta liste de conversations et de tes contacts.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRemoveConfirmDialog = false
+                        onBack()
+                        onRemovePeer(peer.peerId)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = WarmCoral),
+                    modifier = Modifier.testTag("confirm_remove_peer_button")
+                ) {
+                    Text("Supprimer")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showRemoveConfirmDialog = false }) {
                     Text("Annuler")
                 }
             }

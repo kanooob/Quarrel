@@ -1299,6 +1299,31 @@ class IdentityStore(private val context: Context) {
         }
     }
 
+    private fun threeDefaultRelaysV2Key(dbName: String): Preferences.Key<Boolean> {
+        val safeDb = dbName.trim().ifBlank { "nexo_p2p.db" }
+        return booleanPreferencesKey("three_default_relays_v2_$safeDb")
+    }
+
+    suspend fun hasMigratedThreeDefaultRelaysV2(dbName: String = currentDbName): Boolean {
+        return context.identityDataStore.data.first()[threeDefaultRelaysV2Key(dbName)] ?: false
+    }
+
+    suspend fun markThreeDefaultRelaysV2Migrated(dbName: String = currentDbName) {
+        context.identityDataStore.edit { prefs ->
+            prefs[keyDefaultServersSeeded] = true
+            prefs[keyPrimalCleanServersMigrated] = true
+            prefs[threeDefaultRelaysV2Key(dbName)] = true
+        }
+    }
+
+    internal suspend fun resetDefaultServerSeedFlagsForTest(dbName: String = currentDbName) {
+        context.identityDataStore.edit { prefs ->
+            prefs.remove(keyDefaultServersSeeded)
+            prefs.remove(keyPrimalCleanServersMigrated)
+            prefs.remove(threeDefaultRelaysV2Key(dbName))
+        }
+    }
+
     private fun defaultDeviceName(): String {
         val model = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Appareil"
         return model.take(18)

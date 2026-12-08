@@ -6,6 +6,8 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import android.util.JsonReader
+import android.util.JsonToken
 import fr.galaxie.quarrel.BuildConfig
 import fr.galaxie.quarrel.data.local.ActivityType
 import kotlinx.coroutines.CompletableDeferred
@@ -13,12 +15,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.StringReader
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -27,6 +34,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class DiscordProfileResult(
     val userId: String,
@@ -431,6 +439,212 @@ object DiscordClient {
                 }
             }
         }
+
+    suspend fun findLanyardPresenceByUsername(rawUsername: String): Result<Pair<DiscordProfileResult, DiscordPresenceResult>> {
+        val cleanQuery = rawUsername.trim().removePrefix("@").trim()
+        if (cleanQuery.length < 2 || cleanQuery.length > 32) {
+            return Result.failure(IllegalArgumentException("Nom d'utilisateur Discord invalide"))
+        }
+
+        val resolvedIdResult = withContext(Dispatchers.IO) {
+            val deferred = CompletableDeferred<Result<String>>()
+            val subscribed = AtomicBoolean(false)
+            val wsClient = http.newBuilder()
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder()
+                .url("wss://api.lanyard.rest/socket")
+                .header("User-Agent", "QuarrelAndroid/2.0.0")
+                .build()
+
+            val socket = wsClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching {
+                        val trimmed = text.trimStart()
+                        if (trimmed.contains("\"op\":1") || trimmed.contains("\"op\": 1")) {
+                            if (subscribed.compareAndSet(false, true)) {
+                                webSocket.send("""{"op":2,"d":{"subscribe_to_all":true}}""")
+                            }
+                            return
+                        }
+                        if (trimmed.contains("\"INIT_STATE\"")) {
+                            val matchedId = findUserIdInLanyardInitStateJson(trimmed, cleanQuery)
+                            if (matchedId != null) {
+                                deferred.complete(Result.success(matchedId))
+                            } else {
+                                deferred.complete(
+                                    Result.failure(
+                                        IllegalStateException(
+                                            "Compte @$cleanQuery introuvable sur Lanyard (rejoins discord.gg/lanyard)"
+                                        )
+                                    )
+                                )
+                            }
+                            webSocket.close(1000, "done")
+                        }
+                    }.onFailure { err ->
+                        deferred.complete(Result.failure(err))
+                        webSocket.close(1000, "error")
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (!deferred.isCompleted) {
+                        deferred.complete(
+                            Result.failure(
+                                IllegalStateException(
+                                    t.localizedMessage ?: "Connexion Lanyard impossible"
+                                )
+                            )
+                        )
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!deferred.isCompleted) {
+                        deferred.complete(
+                            Result.failure(
+                                IllegalStateException(
+                                    "Compte @$cleanQuery introuvable sur Lanyard"
+                                )
+                            )
+                        )
+                    }
+                }
+            })
+
+            val awaited = withTimeoutOrNull(12_000L) {
+                deferred.await()
+            }
+            if (awaited == null) {
+                socket.cancel()
+                Result.failure(IllegalStateException("Délai dépassé lors de la recherche sur Lanyard"))
+            } else {
+                awaited
+            }
+        }
+
+        val matchedId = resolvedIdResult.getOrElse { return Result.failure(it) }
+        return fetchLanyardPresence(matchedId)
+    }
+
+    internal fun findUserIdInLanyardInitStateJson(initStateJson: String, rawQuery: String): String? {
+        val target = normalizeDiscordHandle(rawQuery)
+        if (target.isBlank()) return null
+
+        var fallbackGlobalMatch: String? = null
+        JsonReader(StringReader(initStateJson)).use { reader ->
+            if (reader.peek() != JsonToken.BEGIN_OBJECT) return null
+            reader.beginObject()
+            while (reader.hasNext()) {
+                val key = reader.nextName()
+                when (key) {
+                    "d" -> {
+                        if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                            val match = scanLanyardUserMap(reader, target)
+                            if (match.first != null) return match.first
+                            if (fallbackGlobalMatch == null) fallbackGlobalMatch = match.second
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                    "op", "t", "seq" -> reader.skipValue()
+                    else -> {
+                        // Support direct user-id -> payload map if envelope omitted
+                        if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                            val res = inspectSingleLanyardUserEntry(reader, key, target)
+                            if (res.first != null) return res.first
+                            if (fallbackGlobalMatch == null) fallbackGlobalMatch = res.second
+                        } else {
+                            reader.skipValue()
+                        }
+                    }
+                }
+            }
+            reader.endObject()
+        }
+        return fallbackGlobalMatch
+    }
+
+    private fun scanLanyardUserMap(reader: JsonReader, target: String): Pair<String?, String?> {
+        var exactUsernameId: String? = null
+        var fallbackDisplayId: String? = null
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val entryUserId = reader.nextName()
+            if (exactUsernameId == null && reader.peek() == JsonToken.BEGIN_OBJECT) {
+                val (exact, fallback) = inspectSingleLanyardUserEntry(reader, entryUserId, target)
+                if (exact != null) exactUsernameId = exact
+                if (fallbackDisplayId == null && fallback != null) fallbackDisplayId = fallback
+            } else {
+                reader.skipValue()
+            }
+        }
+        reader.endObject()
+        return exactUsernameId to fallbackDisplayId
+    }
+
+    private fun inspectSingleLanyardUserEntry(
+        reader: JsonReader,
+        entryKeyId: String,
+        target: String
+    ): Pair<String?, String?> {
+        var resolvedId = entryKeyId
+        var username = ""
+        var globalName = ""
+        var displayName = ""
+
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val field = reader.nextName()
+            if (field == "discord_user" && reader.peek() == JsonToken.BEGIN_OBJECT) {
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    val userField = reader.nextName()
+                    when (userField) {
+                        "id" -> resolvedId = readNullableString(reader).ifBlank { resolvedId }
+                        "username" -> username = readNullableString(reader)
+                        "global_name" -> globalName = readNullableString(reader)
+                        "display_name" -> displayName = readNullableString(reader)
+                        else -> reader.skipValue()
+                    }
+                }
+                reader.endObject()
+            } else {
+                reader.skipValue()
+            }
+        }
+        reader.endObject()
+
+        if (!resolvedId.matches(Regex("^\\d{15,22}$"))) return null to null
+        val normUsername = normalizeDiscordHandle(username)
+        if (normUsername.isNotBlank() && normUsername == target) {
+            return resolvedId to null
+        }
+        val normGlobal = normalizeDiscordHandle(globalName)
+        val normDisplay = normalizeDiscordHandle(displayName)
+        if ((normGlobal.isNotBlank() && normGlobal == target) ||
+            (normDisplay.isNotBlank() && normDisplay == target)
+        ) {
+            return null to resolvedId
+        }
+        return null to null
+    }
+
+    private fun readNullableString(reader: JsonReader): String {
+        return if (reader.peek() == JsonToken.NULL) {
+            reader.nextNull()
+            ""
+        } else {
+            reader.nextString().orEmpty()
+        }
+    }
+
+    private fun normalizeDiscordHandle(raw: String): String {
+        val noAt = raw.trim().removePrefix("@").trim()
+        val clean = if (noAt.endsWith("#0")) noAt.removeSuffix("#0") else noAt
+        return clean.lowercase()
+    }
 }
 
 data class AudioPlaybackState(

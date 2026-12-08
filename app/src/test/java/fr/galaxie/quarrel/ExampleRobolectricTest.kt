@@ -7,6 +7,7 @@ import fr.galaxie.quarrel.crypto.NostrCrypto
 import fr.galaxie.quarrel.data.identity.BiometricLockHelper
 import fr.galaxie.quarrel.data.identity.IdentityStore
 import fr.galaxie.quarrel.data.local.ChatMessageEntity
+import fr.galaxie.quarrel.data.local.DeliveryStatus
 import fr.galaxie.quarrel.data.local.FeedPostEntity
 import fr.galaxie.quarrel.data.local.NexoDatabase
 import fr.galaxie.quarrel.data.local.PeerEntity
@@ -782,7 +783,223 @@ class ExampleRobolectricTest {
         assertEquals("Ne pas déranger", DiscordClient.formatStatusLabel("dnd"))
         assertEquals("Hors ligne", DiscordClient.formatStatusLabel("offline"))
     }
+
+    @Test
+    fun `ensureDefaultFreeEncryptedServersSeeded restores all 3 default relays when existing install only has primal`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                repository.getOrCreateIdentity()
+                identityStore.resetDefaultServerSeedFlagsForTest()
+                // Simulate legacy/upgraded install where default_servers_seeded was already true with only 1 relay
+                db.serverDao().upsertServer(
+                    fr.galaxie.quarrel.data.local.ServerEntity(
+                        id = "default_primal_net",
+                        type = fr.galaxie.quarrel.data.local.ServerType.NOSTR,
+                        url = "wss://relay.primal.net",
+                        name = "Primal Public Relay",
+                        description = "Serveur relais",
+                        enabled = true,
+                        status = fr.galaxie.quarrel.data.local.ServerStatus.IDLE
+                    )
+                )
+                identityStore.markDefaultServersSeeded()
+
+                repository.ensureDefaultFreeEncryptedServersSeeded()
+
+                val servers = repository.getAllServersOnce()
+                val urls = servers.map { it.url }.toSet()
+                assertEquals(3, servers.size)
+                assertTrue("wss://nos.lol" in urls)
+                assertTrue("wss://relay.damus.io" in urls)
+                assertTrue("wss://relay.primal.net" in urls)
+                assertTrue(servers.all { it.enabled })
+
+                // Explicit user deletion after v2 migration stays deleted
+                val nos = servers.first { it.url == "wss://nos.lol" }
+                repository.deleteServer(nos)
+                repository.ensureDefaultFreeEncryptedServersSeeded()
+                val remainingUrls = repository.getAllServersOnce().map { it.url }.toSet()
+                assertEquals(2, remainingUrls.size)
+                assertFalse("wss://nos.lol" in remainingUrls)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `discord lanyard init state parser resolves username, legacy #0 tag, at-sign and global name`() {
+        val sampleInitState = """
+            {
+              "op": 0,
+              "t": "INIT_STATE",
+              "d": {
+                "111111111111111111": {
+                  "discord_user": {
+                    "id": "111111111111111111",
+                    "username": "alice_dev",
+                    "global_name": "Alice Display",
+                    "display_name": "Alice"
+                  },
+                  "discord_status": "online",
+                  "activities": [{"name": "Visual Studio Code", "type": 0}]
+                },
+                "222222222222222222": {
+                  "discord_user": {
+                    "id": "222222222222222222",
+                    "username": "bob.gamer",
+                    "global_name": "Bobby",
+                    "display_name": "Bobby"
+                  },
+                  "discord_status": "dnd",
+                  "spotify": {"song": "Track", "artist": "Artist"}
+                }
+              }
+            }
+        """.trimIndent()
+
+        assertEquals("111111111111111111", DiscordClient.findUserIdInLanyardInitStateJson(sampleInitState, "alice_dev"))
+        assertEquals("111111111111111111", DiscordClient.findUserIdInLanyardInitStateJson(sampleInitState, "@Alice_Dev"))
+        assertEquals("111111111111111111", DiscordClient.findUserIdInLanyardInitStateJson(sampleInitState, "alice_dev#0"))
+        assertEquals("222222222222222222", DiscordClient.findUserIdInLanyardInitStateJson(sampleInitState, "Bobby"))
+        assertNull(DiscordClient.findUserIdInLanyardInitStateJson(sampleInitState, "nobody_here"))
+    }
+
+    @Test
+    fun `incoming server chat skips unread increment when chat is open, timestamp already read, or duplicate`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                repository.getOrCreateIdentity()
+                val alice = NostrCrypto.generateKeyPair()
+                val peer = PeerEntity(
+                    peerId = "peer_alice_seen",
+                    displayName = "Alice",
+                    publicKeyBase64 = "pk_alice_seen",
+                    nostrPubHex = alice.publicKeyHex,
+                    isApproved = true,
+                    unreadCount = 0
+                )
+                db.peerDao().upsertPeer(peer)
+
+                // 1. Message received while conversation is currently open -> marked READ, unread stays 0
+                repository.activeChatPeerId = peer.peerId
+                assertTrue(
+                    repository.saveIncomingServerChat(
+                        eventId = "msg_open_1",
+                        senderPubHex = alice.publicKeyHex,
+                        text = "Coucou en direct",
+                        imageBytes = null,
+                        timestampMillis = 20_000L
+                    )
+                )
+                val openMsg = db.chatMessageDao().getMessageById("msg_open_1")!!
+                assertEquals(DeliveryStatus.READ, openMsg.deliveryStatus)
+                assertEquals(0, db.peerDao().getPeerById(peer.peerId)!!.unreadCount)
+
+                // 2. Duplicate eventId is ignored
+                assertFalse(
+                    repository.saveIncomingServerChat(
+                        eventId = "msg_open_1",
+                        senderPubHex = alice.publicKeyHex,
+                        text = "Coucou en direct",
+                        imageBytes = null,
+                        timestampMillis = 20_000L
+                    )
+                )
+
+                // 3. Older message arriving out-of-order while chat is closed (ts <= latestReadTs) -> already seen
+                repository.activeChatPeerId = null
+                assertTrue(
+                    repository.saveIncomingServerChat(
+                        eventId = "msg_old_2",
+                        senderPubHex = alice.publicKeyHex,
+                        text = "Ancien message rattrapé",
+                        imageBytes = null,
+                        timestampMillis = 15_000L
+                    )
+                )
+                val olderMsg = db.chatMessageDao().getMessageById("msg_old_2")!!
+                assertEquals(DeliveryStatus.READ, olderMsg.deliveryStatus)
+                assertEquals(0, db.peerDao().getPeerById(peer.peerId)!!.unreadCount)
+
+                // 4. Genuinely newer message while chat is closed -> DELIVERED & unread incremented
+                assertTrue(
+                    repository.saveIncomingServerChat(
+                        eventId = "msg_new_3",
+                        senderPubHex = alice.publicKeyHex,
+                        text = "Nouveau message non vu",
+                        imageBytes = null,
+                        timestampMillis = 30_000L
+                    )
+                )
+                val newerMsg = db.chatMessageDao().getMessageById("msg_new_3")!!
+                assertEquals(DeliveryStatus.DELIVERED, newerMsg.deliveryStatus)
+                assertEquals(1, db.peerDao().getPeerById(peer.peerId)!!.unreadCount)
+            }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `addOrUpdateNostrContact uses handle fallback and upgrades npub placeholder to real pseudo`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, NexoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val identityStore = IdentityStore(context)
+        val repository = NexoRepository(context, db, identityStore)
+
+        try {
+            runBlocking {
+                repository.getOrCreateIdentity()
+                val bob = NostrCrypto.generateKeyPair()
+
+                // First contact without displayName falls back to @handle rather than npub1...
+                val initial = repository.addOrUpdateNostrContact(
+                    pubHex = bob.publicKeyHex,
+                    displayName = null,
+                    handle = "bob_paris",
+                    isApproved = false
+                )
+                assertEquals("@bob_paris", initial.displayName)
+                assertEquals("bob_paris", initial.handle)
+
+                // Incoming npub placeholder if no name or handle, then replaced cleanly when profile arrives
+                val carol = NostrCrypto.generateKeyPair()
+                val pending = repository.addOrUpdateNostrContact(
+                    pubHex = carol.publicKeyHex,
+                    displayName = null,
+                    handle = null,
+                    isApproved = false
+                )
+                assertTrue(pending.displayName.startsWith("npub1"))
+
+                val upgraded = repository.addOrUpdateNostrContact(
+                    pubHex = carol.publicKeyHex,
+                    displayName = "Carol",
+                    handle = "carol42",
+                    isApproved = false
+                )
+                assertEquals("Carol", upgraded.displayName)
+                assertEquals("carol42", upgraded.handle)
+            }
+        } finally {
+            db.close()
+        }
+    }
 }
-
-
-
