@@ -939,6 +939,8 @@ fun NexoAppRoot(
         if (callState.phase != CallPhase.IDLE) {
             CallScreen(
                 callState = callState,
+                availableFriends = peers.filter { !it.isGroup && it.isApproved && !it.isBlocked },
+                onInvitePeers = { selectedPeers -> viewModel.invitePeersToCall(selectedPeers) },
                 onAccept = { viewModel.acceptCall(callState.callId) },
                 onReject = { viewModel.rejectCall(callState.callId) },
                 onHangup = { viewModel.hangupCall() },

@@ -864,8 +864,8 @@ class FederationManager(
                     "${json.optString("targetId")}:${json.optString("emoji")}:${json.optLong("ts", item.createdAtMillis)}"
                 "presence", "location", "profile", "avatar" ->
                     json.optLong("ts", item.createdAtMillis).toString()
-                "call_invite", "call_accept", "call_reject", "call_hangup" ->
-                    json.optString("callId", item.eventId)
+                "call_invite", "call_accept", "call_reject", "call_hangup", "call_participants_update" ->
+                    "${json.optString("callId", item.eventId)}:${json.optLong("ts", item.createdAtMillis)}"
                 else -> item.eventId
             }
             val innerDedupKey = "$myHexLower:${item.senderPubHex.lowercase()}:$nxType:$logicalId"
@@ -1288,7 +1288,7 @@ class FederationManager(
                         repository.markOutgoingMessagesRead(existingPeer.peerId, upToTs)
                     }
                 }
-                "call_invite", "call_accept", "call_reject", "call_hangup" -> {
+                "call_invite", "call_accept", "call_reject", "call_hangup", "call_participants_update" -> {
                     if (!isMine && existingPeer != null) {
                         onCallPacketReceived?.invoke(item.senderPubHex.lowercase(), json)
                     }

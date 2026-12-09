@@ -2340,6 +2340,12 @@ class NexoViewModel(application: Application) : AndroidViewModel(application) {
     // --- Voice Calls ---
     fun startCall(peer: PeerEntity) = callManager.startCall(peer)
 
+    fun startMultiCall(peers: List<PeerEntity>, title: String? = null) =
+        callManager.startMultiCall(peers, title)
+
+    fun invitePeersToCall(peers: List<PeerEntity>) =
+        callManager.invitePeersToCall(peers)
+
     fun startCallByPeerId(peerId: String) {
         viewModelScope.launch {
             val peer = repository.getPeerById(peerId)

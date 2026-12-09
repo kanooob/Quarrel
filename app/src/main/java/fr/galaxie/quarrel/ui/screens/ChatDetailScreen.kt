@@ -391,7 +391,7 @@ fun ChatDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (onStartCall != null && peer != null && !peer.isGroup && peer.isApproved && !peer.isBlocked) {
+                        if (onStartCall != null && peer != null && peer.isApproved && !peer.isBlocked) {
                             IconButton(
                                 onClick = {
                                     val granted = ContextCompat.checkSelfPermission(
@@ -406,31 +406,17 @@ fun ChatDetailScreen(
                                 },
                                 modifier = Modifier
                                     .size(42.dp)
-                                    .clip(CircleShape)
-                                    .background(DiscordGreen.copy(alpha = 0.16f))
                                     .minimumInteractiveComponentSize()
                                     .testTag("chat_header_call_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Call,
-                                    contentDescription = "Appeler ${peer.displayName}",
+                                    contentDescription = if (peer.isGroup) {
+                                        "Appeler le groupe ${peer.displayName}"
+                                    } else {
+                                        "Appeler ${peer.displayName}"
+                                    },
                                     tint = DiscordGreen,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                        if (onOpenCameraForPeer != null && peer?.isApproved == true) {
-                            IconButton(
-                                onClick = onOpenCameraForPeer,
-                                modifier = Modifier
-                                    .size(42.dp)
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("chat_header_camera_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.CameraAlt,
-                                    contentDescription = "Envoyer une photo",
-                                    tint = if (showStreaks && expiringStreak) WarmCoral else SnapYellow,
                                     modifier = Modifier.size(21.dp)
                                 )
                             }

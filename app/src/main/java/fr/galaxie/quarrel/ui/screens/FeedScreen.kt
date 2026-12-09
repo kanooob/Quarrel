@@ -8,9 +8,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,9 +83,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -1062,6 +1066,7 @@ fun FeedScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FeedPostCard(
     post: FeedPostEntity,
@@ -1369,6 +1374,40 @@ private fun FeedPostCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val haptic = LocalHapticFeedback.current
+                var showLikersDialog by remember(post.id) { mutableStateOf(false) }
+                val likedEntries = remember(isMine, post.likedByJson, allPeers, myIdentity) {
+                    if (!isMine) return@remember emptyList()
+                    val arr = runCatching { JSONArray(post.likedByJson) }.getOrNull() ?: return@remember emptyList()
+                    val myIds = setOfNotNull(
+                        "me",
+                        myIdentity?.peerId?.lowercase(),
+                        myIdentity?.nostrPublicKeyHex?.lowercase()
+                    )
+                    buildList<Pair<String, PeerEntity?>> {
+                        for (i in 0 until arr.length()) {
+                            val actor = arr.optString(i).trim()
+                            if (actor.isBlank()) continue
+                            if (actor.lowercase() in myIds) {
+                                if (none { it.first == "Moi" }) add("Moi" to null)
+                            } else {
+                                val matchedPeer = allPeers.find {
+                                    !it.isGroup && (
+                                        it.peerId == actor ||
+                                            it.nostrPubHex.equals(actor, ignoreCase = true)
+                                        )
+                                }
+                                val label = matchedPeer?.displayName ?: "Ami"
+                                if (matchedPeer != null && none { it.second?.peerId == matchedPeer.peerId }) {
+                                    add(label to matchedPeer)
+                                } else if (matchedPeer == null && none { it.first == label }) {
+                                    add(label to null)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1385,8 +1424,17 @@ private fun FeedPostCard(
                                 if (post.isLikedByMe) SnapPink.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outline,
                                 RoundedCornerShape(4.dp)
                             )
-                            .clickable(onClick = onToggleLike)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .combinedClickable(
+                                onClick = onToggleLike,
+                                onLongClick = if (isMine) {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showLikersDialog = true
+                                    }
+                                } else null
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("feed_post_like_button_${post.id}"),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -1397,7 +1445,7 @@ private fun FeedPostCard(
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = if (post.likesCount > 0) "${post.likesCount}" else "J’aime",
+                            text = "${post.likesCount}",
                             style = MaterialTheme.typography.labelMedium,
                             color = if (post.isLikedByMe) SnapPink else MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1424,75 +1472,31 @@ private fun FeedPostCard(
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = if (commentsCount > 0) "$commentsCount" else "Commenter",
+                            text = "$commentsCount",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
 
-                    var showLikersDialog by remember(post.id) { mutableStateOf(false) }
-                    val likedEntries = remember(isMine, post.likedByJson, allPeers, myIdentity) {
-                        if (!isMine) return@remember emptyList()
-                        val arr = runCatching { JSONArray(post.likedByJson) }.getOrNull() ?: return@remember emptyList()
-                        val myIds = setOfNotNull(
-                            "me",
-                            myIdentity?.peerId?.lowercase(),
-                            myIdentity?.nostrPublicKeyHex?.lowercase()
-                        )
-                        buildList<Pair<String, PeerEntity?>> {
-                            for (i in 0 until arr.length()) {
-                                val actor = arr.optString(i).trim()
-                                if (actor.isBlank()) continue
-                                if (actor.lowercase() in myIds) {
-                                    if (none { it.first == "Moi" }) add("Moi" to null)
-                                } else {
-                                    val matchedPeer = allPeers.find {
-                                        !it.isGroup && (
-                                            it.peerId == actor ||
-                                                it.nostrPubHex.equals(actor, ignoreCase = true)
-                                            )
-                                    }
-                                    val label = matchedPeer?.displayName ?: "Ami"
-                                    if (matchedPeer != null && none { it.second?.peerId == matchedPeer.peerId }) {
-                                        add(label to matchedPeer)
-                                    } else if (matchedPeer == null && none { it.first == label }) {
-                                        add(label to null)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (isMine && post.likesCount > 0 && likedEntries.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = SnapPink.copy(alpha = 0.10f),
-                            border = BorderStroke(0.75.dp, SnapPink.copy(alpha = 0.35f)),
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable { showLikersDialog = true }
-                                .testTag("feed_post_likers_button_${post.id}")
-                        ) {
-                            Text(
-                                text = "♥ ${likedEntries.joinToString(", ") { it.first }}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = SnapPink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-
-                    if (showLikersDialog && isMine) {
-                        AlertDialog(
-                            onDismissRequest = { showLikersDialog = false },
-                            title = {
-                                Text("J’aime (${post.likesCount})")
-                            },
-                            text = {
+                if (showLikersDialog && isMine) {
+                    AlertDialog(
+                        onDismissRequest = { showLikersDialog = false },
+                        title = {
+                            Text("J’aime (${post.likesCount})")
+                        },
+                        text = {
+                            if (likedEntries.isEmpty()) {
+                                Text(
+                                    text = if (post.likesCount > 0) {
+                                        "${post.likesCount} personne(s) ont aimé cette publication."
+                                    } else {
+                                        "Aucun j’aime pour le moment."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     likedEntries.forEach { (label, likerPeer) ->
                                         Row(
@@ -1521,18 +1525,17 @@ private fun FeedPostCard(
                                         }
                                     }
                                 }
-                            },
-                            confirmButton = {
-                                TextButton(
-                                    onClick = { showLikersDialog = false },
-                                    modifier = Modifier.testTag("feed_post_likers_close_${post.id}")
-                                ) {
-                                    Text("Fermer")
-                                }
                             }
-                        )
-                    }
-
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = { showLikersDialog = false },
+                                modifier = Modifier.testTag("feed_post_likers_close_${post.id}")
+                            ) {
+                                Text("Fermer")
+                            }
+                        }
+                    )
                 }
             }
         }

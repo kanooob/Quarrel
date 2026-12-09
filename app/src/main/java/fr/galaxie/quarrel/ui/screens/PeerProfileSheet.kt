@@ -500,45 +500,50 @@ fun PeerProfileScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Button(
+                    Surface(
                         onClick = onOpenChat,
+                        shape = RoundedCornerShape(8.dp),
+                        color = SnapYellow.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, SnapYellow.copy(alpha = 0.65f)),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
-                            .testTag("profile_sheet_chat_button"),
-                        shape = RoundedCornerShape(6.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SnapYellow,
-                            contentColor = SnapYellowInk
-                        )
+                            .minimumInteractiveComponentSize()
+                            .testTag("profile_sheet_chat_button")
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Discussion", fontWeight = FontWeight.Bold)
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Chat,
+                                contentDescription = "Discussion",
+                                tint = SnapYellow,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                     if (onOpenCameraForPeer != null) {
-                        OutlinedButton(
+                        Surface(
                             onClick = onOpenCameraForPeer,
+                            shape = RoundedCornerShape(8.dp),
+                            color = SnapBlue.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, SnapBlue.copy(alpha = 0.65f)),
                             modifier = Modifier
                                 .weight(1f)
                                 .height(48.dp)
                                 .minimumInteractiveComponentSize()
-                                .testTag("peer_profile_send_photo_button"),
-                            shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(1.dp, SnapBlue.copy(alpha = 0.7f))
+                                .testTag("peer_profile_send_photo_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.CameraAlt,
-                                contentDescription = null,
-                                tint = SnapBlue,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Envoyer photo", color = SnapBlue, fontWeight = FontWeight.SemiBold)
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.CameraAlt,
+                                    contentDescription = "Envoyer une photo",
+                                    tint = SnapBlue,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
-                    if (onStartCall != null && !peer.isGroup && peer.isApproved && !peer.isBlocked) {
-                        IconButton(
+                    if (onStartCall != null && peer.isApproved && !peer.isBlocked) {
+                        Surface(
                             onClick = {
                                 val granted = ContextCompat.checkSelfPermission(
                                     context,
@@ -550,19 +555,27 @@ fun PeerProfileScreen(
                                     micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
                             },
+                            shape = RoundedCornerShape(8.dp),
+                            color = DiscordGreen.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, DiscordGreen.copy(alpha = 0.65f)),
                             modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(DiscordGreen.copy(alpha = 0.18f))
+                                .weight(1f)
+                                .height(48.dp)
                                 .minimumInteractiveComponentSize()
                                 .testTag("peer_profile_call_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Call,
-                                contentDescription = "Appeler ${peer.displayName}",
-                                tint = DiscordGreen,
-                                modifier = Modifier.size(22.dp)
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.Call,
+                                    contentDescription = if (peer.isGroup) {
+                                        "Appeler le groupe ${peer.displayName}"
+                                    } else {
+                                        "Appeler ${peer.displayName}"
+                                    },
+                                    tint = DiscordGreen,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                 }

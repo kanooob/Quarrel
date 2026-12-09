@@ -30,9 +30,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class CallPhase {
@@ -42,12 +44,31 @@ enum class CallPhase {
     ACTIVE
 }
 
+enum class ParticipantCallStatus {
+    RINGING,
+    CONNECTED,
+    DECLINED,
+    LEFT
+}
+
+data class CallParticipant(
+    val peerId: String,
+    val nostrPubHex: String = "",
+    val displayName: String,
+    val avatarPath: String? = null,
+    val status: ParticipantCallStatus = ParticipantCallStatus.RINGING,
+    val lastAudioAtMillis: Long = 0L
+)
+
 data class CallUiState(
     val callId: String = "",
     val peerId: String = "",
     val peerNostrPubHex: String = "",
     val peerName: String = "",
     val peerAvatarPath: String? = null,
+    val isGroupCall: Boolean = false,
+    val groupId: String = "",
+    val participants: List<CallParticipant> = emptyList(),
     val phase: CallPhase = CallPhase.IDLE,
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
@@ -188,11 +209,12 @@ class CallManager(
     private val seenSignals: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val seenAudioSeq: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val audioSeqCounter = AtomicInteger(0)
+    private val remoteTracks = ConcurrentHashMap<String, AudioTrack>()
+    private val lastAudioUiUpdateMs = ConcurrentHashMap<String, Long>()
 
     private var timeoutJob: Job? = null
     private var toneJob: Job? = null
     private var captureJob: Job? = null
-    private var audioTrack: AudioTrack? = null
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
@@ -202,10 +224,6 @@ class CallManager(
     }
 
     fun startCall(peer: PeerEntity) {
-        if (peer.isGroup) {
-            _state.value = _state.value.copy(noticeMessage = "Les appels sont disponibles en 1-à-1 avec vos amis.")
-            return
-        }
         if (!peer.isApproved || peer.isBlocked) {
             _state.value = _state.value.copy(noticeMessage = "Validez d'abord cet ami avant de l'appeler.")
             return
@@ -215,9 +233,46 @@ class CallManager(
             return
         }
 
+        if (peer.isGroup) {
+            scope.launch {
+                val me = repository.getOrCreateIdentity()
+                val members = repository.resolveGroupMemberPeers(peer)
+                    .filter {
+                        it.isApproved &&
+                            !it.isBlocked &&
+                            !it.isGroup &&
+                            it.peerId != me.peerId &&
+                            !it.nostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+                    }
+                if (members.isEmpty()) {
+                    _state.value = _state.value.copy(
+                        noticeMessage = "Aucun membre joignable dans ce groupe pour le moment."
+                    )
+                    return@launch
+                }
+                startMultiCallInternal(
+                    targets = members,
+                    callTitle = peer.displayName,
+                    isGroupCall = true,
+                    groupId = peer.peerId,
+                    groupAvatarPath = peer.avatarPath
+                )
+            }
+            return
+        }
+
         val callId = UUID.randomUUID().toString()
         audioSeqCounter.set(0)
         seenAudioSeq.clear()
+        lastAudioUiUpdateMs.clear()
+
+        val singleParticipant = CallParticipant(
+            peerId = peer.peerId,
+            nostrPubHex = peer.nostrPubHex.orEmpty(),
+            displayName = peer.displayName,
+            avatarPath = peer.avatarPath,
+            status = ParticipantCallStatus.RINGING
+        )
 
         _state.value = CallUiState(
             callId = callId,
@@ -225,6 +280,9 @@ class CallManager(
             peerNostrPubHex = peer.nostrPubHex.orEmpty(),
             peerName = peer.displayName,
             peerAvatarPath = peer.avatarPath,
+            isGroupCall = false,
+            groupId = "",
+            participants = listOf(singleParticipant),
             phase = CallPhase.OUTGOING_RINGING,
             isMuted = false,
             isSpeakerOn = false,
@@ -245,6 +303,193 @@ class CallManager(
         }
     }
 
+    fun startMultiCall(peers: List<PeerEntity>, title: String? = null) {
+        if (_state.value.phase != CallPhase.IDLE) {
+            _state.value = _state.value.copy(noticeMessage = "Un appel est déjà en cours.")
+            return
+        }
+        scope.launch {
+            val me = repository.getOrCreateIdentity()
+            val cleanTargets = peers
+                .filter {
+                    !it.isGroup &&
+                        it.isApproved &&
+                        !it.isBlocked &&
+                        it.peerId != me.peerId &&
+                        !it.nostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+                }
+                .distinctBy { it.peerId }
+            if (cleanTargets.isEmpty()) {
+                _state.value = _state.value.copy(noticeMessage = "Sélectionne au moins un ami à appeler.")
+                return@launch
+            }
+            if (cleanTargets.size == 1 && title.isNullOrBlank()) {
+                startCall(cleanTargets.first())
+                return@launch
+            }
+            val displayTitle = title?.takeIf { it.isNotBlank() }
+                ?: cleanTargets.joinToString(", ") { it.displayName.substringBefore(" ") }
+            startMultiCallInternal(
+                targets = cleanTargets,
+                callTitle = displayTitle,
+                isGroupCall = true,
+                groupId = "",
+                groupAvatarPath = cleanTargets.firstOrNull()?.avatarPath
+            )
+        }
+    }
+
+    private suspend fun startMultiCallInternal(
+        targets: List<PeerEntity>,
+        callTitle: String,
+        isGroupCall: Boolean,
+        groupId: String,
+        groupAvatarPath: String?
+    ) {
+        val callId = UUID.randomUUID().toString()
+        audioSeqCounter.set(0)
+        seenAudioSeq.clear()
+        lastAudioUiUpdateMs.clear()
+
+        val participantList = targets.map { member ->
+            CallParticipant(
+                peerId = member.peerId,
+                nostrPubHex = member.nostrPubHex.orEmpty(),
+                displayName = member.displayName,
+                avatarPath = member.avatarPath,
+                status = ParticipantCallStatus.RINGING
+            )
+        }
+
+        _state.value = CallUiState(
+            callId = callId,
+            peerId = groupId.ifBlank { targets.first().peerId },
+            peerNostrPubHex = targets.firstOrNull()?.nostrPubHex.orEmpty(),
+            peerName = callTitle,
+            peerAvatarPath = groupAvatarPath,
+            isGroupCall = isGroupCall || participantList.size > 1,
+            groupId = groupId,
+            participants = participantList,
+            phase = CallPhase.OUTGOING_RINGING,
+            isMuted = false,
+            isSpeakerOn = false,
+            startedAtMillis = 0L,
+            noticeMessage = null
+        )
+
+        startRingTone(isIncoming = false)
+        startRingingTimeout(callId)
+
+        val hexList = targets.mapNotNull { it.nostrPubHex?.lowercase()?.takeIf(String::isNotBlank) }
+        val extraFields = buildMultiPartyExtra(
+            isGroupCall = true,
+            groupId = groupId,
+            groupName = callTitle,
+            participantHexes = hexList
+        )
+        for (member in targets) {
+            sendCallSignal(
+                peer = member,
+                nxType = "call_invite",
+                callId = callId,
+                persistGuarantee = true,
+                extra = extraFields
+            )
+        }
+    }
+
+    fun invitePeersToCall(peersToInvite: List<PeerEntity>) {
+        val current = _state.value
+        if (current.phase != CallPhase.ACTIVE && current.phase != CallPhase.OUTGOING_RINGING) return
+        if (current.callId.isBlank()) return
+
+        scope.launch {
+            val me = repository.getOrCreateIdentity()
+            val existingById = current.participants.associateBy { it.peerId }
+            val candidates = peersToInvite
+                .filter {
+                    !it.isGroup &&
+                        it.isApproved &&
+                        !it.isBlocked &&
+                        it.peerId != me.peerId &&
+                        !it.nostrPubHex.equals(me.nostrPublicKeyHex, ignoreCase = true)
+                }
+                .filter { peer ->
+                    val prev = existingById[peer.peerId]
+                    prev == null ||
+                        prev.status == ParticipantCallStatus.DECLINED ||
+                        prev.status == ParticipantCallStatus.LEFT
+                }
+                .distinctBy { it.peerId }
+
+            if (candidates.isEmpty()) return@launch
+
+            val updatedParticipants = current.participants.toMutableList()
+            for (candidate in candidates) {
+                val entry = CallParticipant(
+                    peerId = candidate.peerId,
+                    nostrPubHex = candidate.nostrPubHex.orEmpty(),
+                    displayName = candidate.displayName,
+                    avatarPath = candidate.avatarPath,
+                    status = ParticipantCallStatus.RINGING
+                )
+                val idx = updatedParticipants.indexOfFirst { it.peerId == candidate.peerId }
+                if (idx >= 0) {
+                    updatedParticipants[idx] = entry
+                } else {
+                    updatedParticipants.add(entry)
+                }
+            }
+
+            val newTitle = if (current.groupId.isNotBlank() && current.peerName.isNotBlank()) {
+                current.peerName
+            } else if (updatedParticipants.size > 1) {
+                updatedParticipants.joinToString(", ") { it.displayName.substringBefore(" ") }
+            } else {
+                current.peerName
+            }
+
+            _state.value = _state.value.copy(
+                isGroupCall = true,
+                peerName = newTitle,
+                participants = updatedParticipants
+            )
+
+            val allHexes = updatedParticipants
+                .mapNotNull { it.nostrPubHex.lowercase().takeIf(String::isNotBlank) }
+                .distinct()
+            val extraFields = buildMultiPartyExtra(
+                isGroupCall = true,
+                groupId = current.groupId,
+                groupName = newTitle,
+                participantHexes = allHexes
+            )
+
+            for (candidate in candidates) {
+                sendCallSignal(
+                    peer = candidate,
+                    nxType = "call_invite",
+                    callId = current.callId,
+                    persistGuarantee = true,
+                    extra = extraFields
+                )
+            }
+
+            // Inform already-connected participants so full-mesh audio works immediately
+            val alreadyConnected = current.participants.filter { it.status == ParticipantCallStatus.CONNECTED }
+            for (connected in alreadyConnected) {
+                val peer = resolveParticipantPeer(connected) ?: continue
+                sendCallSignal(
+                    peer = peer,
+                    nxType = "call_participants_update",
+                    callId = current.callId,
+                    persistGuarantee = false,
+                    extra = extraFields
+                )
+            }
+        }
+    }
+
     fun acceptCall(expectedCallId: String? = null) {
         val current = _state.value
         if (current.phase != CallPhase.INCOMING_RINGING) return
@@ -254,20 +499,45 @@ class CallManager(
         stopRingAndTimeout()
 
         val activeStartedAt = System.currentTimeMillis()
+        val updatedParticipants = current.participants.map { p ->
+            if (p.peerId == current.peerId ||
+                (current.peerNostrPubHex.isNotBlank() && p.nostrPubHex.equals(current.peerNostrPubHex, ignoreCase = true))
+            ) {
+                p.copy(status = ParticipantCallStatus.CONNECTED)
+            } else {
+                p
+            }
+        }
+
         _state.value = current.copy(
             phase = CallPhase.ACTIVE,
+            participants = updatedParticipants,
             startedAtMillis = activeStartedAt,
             noticeMessage = null
         )
 
         scope.launch {
-            val peer = resolveTargetPeer(current)
-            if (peer != null) {
+            val targetPeers = resolveAllParticipantPeers(updatedParticipants, fallbackState = current)
+            val allHexes = updatedParticipants
+                .mapNotNull { it.nostrPubHex.lowercase().takeIf(String::isNotBlank) }
+                .distinct()
+            val extra = if (current.isGroupCall || updatedParticipants.size > 1) {
+                buildMultiPartyExtra(
+                    isGroupCall = true,
+                    groupId = current.groupId,
+                    groupName = current.peerName,
+                    participantHexes = allHexes
+                )
+            } else {
+                null
+            }
+            for (peer in targetPeers) {
                 sendCallSignal(
                     peer = peer,
                     nxType = "call_accept",
                     callId = current.callId,
-                    persistGuarantee = true
+                    persistGuarantee = true,
+                    extra = extra
                 )
             }
             startFullDuplexAudio(current.callId)
@@ -283,8 +553,8 @@ class CallManager(
         stopAudioEngine()
         _state.value = CallUiState()
         scope.launch {
-            val peer = resolveTargetPeer(current)
-            if (peer != null) {
+            val targetPeers = resolveAllParticipantPeers(current.participants, fallbackState = current)
+            for (peer in targetPeers) {
                 sendCallSignal(
                     peer = peer,
                     nxType = "call_reject",
@@ -304,8 +574,14 @@ class CallManager(
         val oldCallId = current.callId
         _state.value = CallUiState(noticeMessage = reason)
         scope.launch {
-            val peer = resolveTargetPeer(current)
-            if (peer != null) {
+            val activeOrRinging = current.participants.filter {
+                it.status == ParticipantCallStatus.CONNECTED || it.status == ParticipantCallStatus.RINGING
+            }
+            val targetPeers = resolveAllParticipantPeers(
+                activeOrRinging.ifEmpty { current.participants },
+                fallbackState = current
+            )
+            for (peer in targetPeers) {
                 sendCallSignal(
                     peer = peer,
                     nxType = "call_hangup",
@@ -366,23 +642,45 @@ class CallManager(
         if (nxType == "call_audio") {
             val current = _state.value
             if (current.phase != CallPhase.ACTIVE || current.callId != callId) return
-            if (current.peerId != peer.peerId && !current.peerNostrPubHex.equals(peer.nostrPubHex, ignoreCase = true)) {
+            val isKnownCaller = current.peerId == peer.peerId ||
+                (!peer.nostrPubHex.isNullOrBlank() && current.peerNostrPubHex.equals(peer.nostrPubHex, ignoreCase = true))
+            val isParticipant = current.participants.any {
+                it.peerId == peer.peerId ||
+                    (!peer.nostrPubHex.isNullOrBlank() && it.nostrPubHex.equals(peer.nostrPubHex, ignoreCase = true))
+            }
+            if (!isKnownCaller && !isParticipant) {
                 return
             }
+
             val seq = json.optInt("seq", -1)
-            val dedupKey = "$callId:$seq"
+            val dedupKey = "$callId:${peer.peerId}:$seq"
             if (seq >= 0 && !seenAudioSeq.add(dedupKey)) return
-            if (seenAudioSeq.size > 1500) seenAudioSeq.clear()
+            if (seenAudioSeq.size > 3000) seenAudioSeq.clear()
             val dataB64 = json.optString("data", "")
             if (dataB64.isBlank()) return
             val adpcm = runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
             val pcm = ImaAdpcmCodec.decode(adpcm)
             if (pcm.isNotEmpty()) {
-                audioTrack?.let { track ->
+                val track = getOrCreateParticipantTrack(peer.peerId)
+                track?.let { t ->
                     runCatching {
-                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                            track.write(pcm, 0, pcm.size)
+                        if (t.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                            t.write(pcm, 0, pcm.size)
                         }
+                    }
+                }
+                val nowMs = System.currentTimeMillis()
+                val prevUiMs = lastAudioUiUpdateMs[peer.peerId] ?: 0L
+                if (nowMs - prevUiMs > 280L) {
+                    lastAudioUiUpdateMs[peer.peerId] = nowMs
+                    val latest = _state.value
+                    if (latest.callId == callId && latest.phase == CallPhase.ACTIVE) {
+                        val updated = latest.participants.map { p ->
+                            if (p.peerId == peer.peerId) {
+                                p.copy(status = ParticipantCallStatus.CONNECTED, lastAudioAtMillis = nowMs)
+                            } else p
+                        }
+                        _state.value = latest.copy(participants = updated)
                     }
                 }
             }
@@ -394,61 +692,133 @@ class CallManager(
             return
         }
 
-        val signalKey = "$nxType:$callId"
+        val signalKey = "$nxType:${peer.peerId}:$callId:${json.optLong("ts", 0L)}"
         if (!seenSignals.add(signalKey)) return
         if (seenSignals.size > 500) seenSignals.clear()
 
         when (nxType) {
             "call_invite" -> {
                 val current = _state.value
+                val incomingIsGroup = json.optBoolean("isGroupCall", false)
+                val incomingGroupId = json.optString("groupId", "")
+                val incomingGroupName = json.optString("groupName", "")
+                val participantHexes = extractHexArray(json.optJSONArray("participantHexes"))
+
                 if (current.phase != CallPhase.IDLE) {
-                    if (current.callId != callId) {
+                    if (current.callId == callId) {
+                        // Existing call updated with new participants
+                        mergeParticipantsIntoCurrentCall(
+                            sender = peer,
+                            participantHexes = participantHexes,
+                            groupName = incomingGroupName,
+                            isGroupCall = incomingIsGroup
+                        )
+                    } else {
                         sendCallSignal(peer, "call_reject", callId, persistGuarantee = true)
                     }
                     return
                 }
+
                 audioSeqCounter.set(0)
                 seenAudioSeq.clear()
+                lastAudioUiUpdateMs.clear()
+
+                val me = repository.getOrCreateIdentity()
+                val localGroup = incomingGroupId.takeIf { it.isNotBlank() }?.let { repository.getPeerById(it) }
+                val participants = buildIncomingParticipants(
+                    caller = peer,
+                    participantHexes = participantHexes,
+                    myPeerId = me.peerId,
+                    myPubHex = me.nostrPublicKeyHex
+                )
+                val isMulti = incomingIsGroup || participants.size > 1
+                val displayTitle = when {
+                    localGroup != null -> localGroup.displayName
+                    incomingGroupName.isNotBlank() -> incomingGroupName
+                    isMulti -> participants.joinToString(", ") { it.displayName.substringBefore(" ") }
+                    else -> peer.displayName
+                }
+
                 _state.value = CallUiState(
                     callId = callId,
                     peerId = peer.peerId,
                     peerNostrPubHex = peer.nostrPubHex.orEmpty(),
-                    peerName = peer.displayName,
-                    peerAvatarPath = peer.avatarPath,
+                    peerName = displayTitle,
+                    peerAvatarPath = localGroup?.avatarPath ?: peer.avatarPath,
+                    isGroupCall = isMulti,
+                    groupId = incomingGroupId,
+                    participants = participants,
                     phase = CallPhase.INCOMING_RINGING,
                     isMuted = false,
                     isSpeakerOn = false,
                     startedAtMillis = 0L
                 )
-                val me = repository.getOrCreateIdentity()
+
                 if (me.notificationsEnabled) {
+                    val notifTitle = if (isMulti && displayTitle != peer.displayName) {
+                        "${peer.displayName} ($displayTitle)"
+                    } else {
+                        peer.displayName
+                    }
                     NexoNotificationHelper.notifyIncomingCall(
                         context = context,
                         callId = callId,
-                        peerId = peer.peerId,
-                        callerName = peer.displayName
+                        peerId = incomingGroupId.ifBlank { peer.peerId },
+                        callerName = notifTitle
                     )
                 }
                 startRingTone(isIncoming = true)
                 startRingingTimeout(callId)
             }
 
+            "call_participants_update" -> {
+                val current = _state.value
+                if (current.callId != callId || current.phase == CallPhase.IDLE) return
+                val participantHexes = extractHexArray(json.optJSONArray("participantHexes"))
+                val groupName = json.optString("groupName", "")
+                mergeParticipantsIntoCurrentCall(
+                    sender = peer,
+                    participantHexes = participantHexes,
+                    groupName = groupName,
+                    isGroupCall = true
+                )
+            }
+
             "call_accept" -> {
                 val current = _state.value
-                if (current.phase == CallPhase.OUTGOING_RINGING && current.callId == callId) {
+                if (current.callId != callId || current.phase == CallPhase.IDLE) return
+
+                val updatedParticipants = updateOrAddParticipant(
+                    participants = current.participants,
+                    peer = peer,
+                    newStatus = ParticipantCallStatus.CONNECTED
+                )
+
+                if (current.phase == CallPhase.OUTGOING_RINGING) {
                     stopRingAndTimeout()
                     _state.value = current.copy(
                         phase = CallPhase.ACTIVE,
+                        participants = updatedParticipants,
                         startedAtMillis = System.currentTimeMillis(),
                         noticeMessage = null
                     )
                     startFullDuplexAudio(callId)
+                } else {
+                    _state.value = current.copy(
+                        participants = updatedParticipants,
+                        noticeMessage = if (current.isGroupCall || updatedParticipants.size > 1) {
+                            "${peer.displayName} a rejoint l’appel"
+                        } else null
+                    )
                 }
             }
 
             "call_reject", "call_hangup" -> {
                 val current = _state.value
-                if (current.callId == callId) {
+                if (current.callId != callId || current.phase == CallPhase.IDLE) return
+
+                val isMulti = current.isGroupCall || current.participants.size > 1
+                if (!isMulti) {
                     NexoNotificationHelper.cancelCallNotification(context, callId)
                     stopRingAndTimeout()
                     stopAudioEngine()
@@ -458,9 +828,180 @@ class CallManager(
                         "Appel terminé."
                     }
                     _state.value = CallUiState(noticeMessage = reason)
+                } else {
+                    val newStatus = if (nxType == "call_reject") {
+                        ParticipantCallStatus.DECLINED
+                    } else {
+                        ParticipantCallStatus.LEFT
+                    }
+                    releaseParticipantTrack(peer.peerId)
+                    val updatedParticipants = updateOrAddParticipant(
+                        participants = current.participants,
+                        peer = peer,
+                        newStatus = newStatus
+                    )
+                    val stillRemaining = updatedParticipants.any {
+                        it.status == ParticipantCallStatus.CONNECTED || it.status == ParticipantCallStatus.RINGING
+                    }
+                    if (!stillRemaining) {
+                        NexoNotificationHelper.cancelCallNotification(context, callId)
+                        stopRingAndTimeout()
+                        stopAudioEngine()
+                        _state.value = CallUiState(noticeMessage = "Appel de groupe terminé.")
+                    } else {
+                        val actionText = if (nxType == "call_reject") "a refusé" else "a quitté l’appel"
+                        _state.value = current.copy(
+                            participants = updatedParticipants,
+                            noticeMessage = "${peer.displayName} $actionText"
+                        )
+                    }
                 }
             }
         }
+    }
+
+    private suspend fun mergeParticipantsIntoCurrentCall(
+        sender: PeerEntity,
+        participantHexes: List<String>,
+        groupName: String,
+        isGroupCall: Boolean
+    ) {
+        val current = _state.value
+        val me = repository.getOrCreateIdentity()
+        val existing = current.participants.toMutableList()
+        if (existing.none { it.peerId == sender.peerId }) {
+            existing.add(
+                CallParticipant(
+                    peerId = sender.peerId,
+                    nostrPubHex = sender.nostrPubHex.orEmpty(),
+                    displayName = sender.displayName,
+                    avatarPath = sender.avatarPath,
+                    status = ParticipantCallStatus.CONNECTED
+                )
+            )
+        }
+        for (hex in participantHexes) {
+            if (hex.equals(me.nostrPublicKeyHex, ignoreCase = true)) continue
+            val known = repository.getPeerByNostrPubHex(hex) ?: continue
+            if (!known.isApproved || known.isBlocked || known.isGroup) continue
+            if (existing.none { it.peerId == known.peerId || it.nostrPubHex.equals(hex, ignoreCase = true) }) {
+                existing.add(
+                    CallParticipant(
+                        peerId = known.peerId,
+                        nostrPubHex = known.nostrPubHex.orEmpty(),
+                        displayName = known.displayName,
+                        avatarPath = known.avatarPath,
+                        status = ParticipantCallStatus.RINGING
+                    )
+                )
+            }
+        }
+        val finalName = groupName.takeIf { it.isNotBlank() } ?: current.peerName
+        _state.value = current.copy(
+            isGroupCall = current.isGroupCall || isGroupCall || existing.size > 1,
+            peerName = finalName,
+            participants = existing
+        )
+    }
+
+    private suspend fun buildIncomingParticipants(
+        caller: PeerEntity,
+        participantHexes: List<String>,
+        myPeerId: String,
+        myPubHex: String
+    ): List<CallParticipant> {
+        val list = mutableListOf(
+            CallParticipant(
+                peerId = caller.peerId,
+                nostrPubHex = caller.nostrPubHex.orEmpty(),
+                displayName = caller.displayName,
+                avatarPath = caller.avatarPath,
+                status = ParticipantCallStatus.CONNECTED
+            )
+        )
+        for (hex in participantHexes) {
+            if (hex.equals(myPubHex, ignoreCase = true)) continue
+            if (hex.equals(caller.nostrPubHex, ignoreCase = true)) continue
+            val p = repository.getPeerByNostrPubHex(hex) ?: continue
+            if (p.peerId == myPeerId || p.isGroup || !p.isApproved || p.isBlocked) continue
+            if (list.none { it.peerId == p.peerId }) {
+                list.add(
+                    CallParticipant(
+                        peerId = p.peerId,
+                        nostrPubHex = p.nostrPubHex.orEmpty(),
+                        displayName = p.displayName,
+                        avatarPath = p.avatarPath,
+                        status = ParticipantCallStatus.RINGING
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    private fun updateOrAddParticipant(
+        participants: List<CallParticipant>,
+        peer: PeerEntity,
+        newStatus: ParticipantCallStatus
+    ): List<CallParticipant> {
+        val idx = participants.indexOfFirst {
+            it.peerId == peer.peerId ||
+                (!peer.nostrPubHex.isNullOrBlank() && it.nostrPubHex.equals(peer.nostrPubHex, ignoreCase = true))
+        }
+        return if (idx >= 0) {
+            participants.mapIndexed { i, item ->
+                if (i == idx) item.copy(status = newStatus) else item
+            }
+        } else {
+            participants + CallParticipant(
+                peerId = peer.peerId,
+                nostrPubHex = peer.nostrPubHex.orEmpty(),
+                displayName = peer.displayName,
+                avatarPath = peer.avatarPath,
+                status = newStatus
+            )
+        }
+    }
+
+    private fun buildMultiPartyExtra(
+        isGroupCall: Boolean,
+        groupId: String,
+        groupName: String,
+        participantHexes: List<String>
+    ): Map<String, Any> = buildMap {
+        put("isGroupCall", isGroupCall)
+        if (groupId.isNotBlank()) put("groupId", groupId)
+        if (groupName.isNotBlank()) put("groupName", groupName)
+        if (participantHexes.isNotEmpty()) {
+            put("participantHexes", JSONArray(participantHexes))
+        }
+    }
+
+    private fun extractHexArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val hex = arr.optString(i).trim().lowercase()
+                if (hex.length == 64) add(hex)
+            }
+        }.distinct()
+    }
+
+    private suspend fun resolveParticipantPeer(participant: CallParticipant): PeerEntity? {
+        return repository.getPeerById(participant.peerId)
+            ?: participant.nostrPubHex.takeIf { it.isNotBlank() }?.let { repository.getPeerByNostrPubHex(it) }
+    }
+
+    private suspend fun resolveAllParticipantPeers(
+        participants: List<CallParticipant>,
+        fallbackState: CallUiState
+    ): List<PeerEntity> {
+        val resolved = participants.mapNotNull { resolveParticipantPeer(it) }
+            .filter { !it.isGroup }
+            .distinctBy { it.peerId }
+        if (resolved.isNotEmpty()) return resolved
+        val fallback = resolveTargetPeer(fallbackState)?.takeIf { !it.isGroup }
+        return listOfNotNull(fallback)
     }
 
     private suspend fun resolveTargetPeer(state: CallUiState): PeerEntity? {
@@ -472,12 +1013,14 @@ class CallManager(
         peer: PeerEntity,
         nxType: String,
         callId: String,
-        persistGuarantee: Boolean
+        persistGuarantee: Boolean,
+        extra: Map<String, Any>? = null
     ) {
         val payload = JSONObject().apply {
             put("nx", nxType)
             put("callId", callId)
             put("ts", System.currentTimeMillis())
+            extra?.forEach { (k, v) -> put(k, v) }
         }
         if (peer.lastHost.isNotBlank() && peer.lastPort > 0) {
             p2pEngine.sendCallPacketToPeer(peer, payload)
@@ -497,9 +1040,8 @@ class CallManager(
         timeoutJob = scope.launch {
             delay(45_000L)
             val current = _state.value
-            if (current.callId == callId &&
-                (current.phase == CallPhase.OUTGOING_RINGING || current.phase == CallPhase.INCOMING_RINGING)
-            ) {
+            if (current.callId != callId) return@launch
+            if (current.phase == CallPhase.OUTGOING_RINGING || current.phase == CallPhase.INCOMING_RINGING) {
                 NexoNotificationHelper.cancelCallNotification(context, callId)
                 stopRingAndTimeout()
                 stopAudioEngine()
@@ -509,8 +1051,8 @@ class CallManager(
                     "Appel manqué de ${current.peerName}."
                 }
                 _state.value = CallUiState(noticeMessage = msg)
-                val peer = resolveTargetPeer(current)
-                if (peer != null) {
+                val targetPeers = resolveAllParticipantPeers(current.participants, fallbackState = current)
+                for (peer in targetPeers) {
                     sendCallSignal(peer, "call_hangup", callId, persistGuarantee = true)
                 }
             }
@@ -542,11 +1084,12 @@ class CallManager(
         toneJob = null
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startFullDuplexAudio(callId: String) {
-        stopAudioEngine()
-        applyAudioRouting(speakerOn = _state.value.isSpeakerOn, active = true)
-
+    private fun getOrCreateParticipantTrack(participantKey: String): AudioTrack? {
+        remoteTracks[participantKey]?.let { existing ->
+            if (existing.state == AudioTrack.STATE_INITIALIZED) return existing
+            remoteTracks.remove(participantKey)
+            runCatching { existing.release() }
+        }
         val outBufSize = maxOf(
             AudioTrack.getMinBufferSize(
                 SAMPLE_RATE_HZ,
@@ -555,7 +1098,7 @@ class CallManager(
             ),
             CHUNK_SAMPLES * 4
         )
-        runCatching {
+        return runCatching {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -574,8 +1117,22 @@ class CallManager(
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track.play()
-            audioTrack = track
-        }
+            remoteTracks[participantKey] = track
+            track
+        }.getOrNull()
+    }
+
+    private fun releaseParticipantTrack(participantKey: String) {
+        val track = remoteTracks.remove(participantKey) ?: return
+        runCatching { track.pause() }
+        runCatching { track.flush() }
+        runCatching { track.release() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startFullDuplexAudio(callId: String) {
+        stopAudioEngine()
+        applyAudioRouting(speakerOn = _state.value.isSpeakerOn, active = true)
 
         val hasMic = ContextCompat.checkSelfPermission(
             context,
@@ -659,18 +1216,26 @@ class CallManager(
                             put("data", b64)
                         }
                         val currentState = _state.value
-                        val peer = resolveTargetPeer(currentState)
-                        var sentLan = false
-                        if (peer != null && peer.lastHost.isNotBlank() && peer.lastPort > 0) {
-                            sentLan = p2pEngine.sendCallPacketToPeer(peer, audioJson)
+                        val connectedTargets = currentState.participants
+                            .filter { it.status == ParticipantCallStatus.CONNECTED }
+                        val resolvedTargets = if (connectedTargets.isNotEmpty()) {
+                            connectedTargets.mapNotNull { resolveParticipantPeer(it) }.distinctBy { it.peerId }
+                        } else {
+                            listOfNotNull(resolveTargetPeer(currentState)?.takeIf { !it.isGroup })
                         }
-                        val hex = currentState.peerNostrPubHex
-                        if (!sentLan && hex.isNotBlank()) {
-                            federationManager.sendFastCallPayload(
-                                recipientHex = hex,
-                                payload = audioJson,
-                                alsoPersistGiftWrap = false
-                            )
+                        for (peer in resolvedTargets) {
+                            var sentLan = false
+                            if (peer.lastHost.isNotBlank() && peer.lastPort > 0) {
+                                sentLan = p2pEngine.sendCallPacketToPeer(peer, audioJson)
+                            }
+                            val hex = peer.nostrPubHex
+                            if (!sentLan && !hex.isNullOrBlank()) {
+                                federationManager.sendFastCallPayload(
+                                    recipientHex = hex,
+                                    payload = audioJson,
+                                    alsoPersistGiftWrap = false
+                                )
+                            }
                         }
                     }
                 }
@@ -701,10 +1266,11 @@ class CallManager(
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
-        runCatching { audioTrack?.pause() }
-        runCatching { audioTrack?.flush() }
-        runCatching { audioTrack?.release() }
-        audioTrack = null
+        val keys = remoteTracks.keys().toList()
+        for (k in keys) {
+            releaseParticipantTrack(k)
+        }
+        remoteTracks.clear()
         applyAudioRouting(speakerOn = false, active = false)
     }
 }
